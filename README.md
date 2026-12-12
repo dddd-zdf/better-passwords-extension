@@ -1,13 +1,14 @@
-# Better Passwords (extension for Apple Passwords)
+# Better Passwords
 
 [![CI](https://github.com/fanckush/better-passwords-extension/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/fanckush/better-passwords-extension/actions/workflows/ci.yml)
-[![Coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Ffanckush%2Fbetter-passwords-extension%2Fbadges%2Fcoverage.json)](https://github.com/fanckush/better-passwords-extension/actions/workflows/ci.yml)
-[![Latest release](https://img.shields.io/github/v/release/fanckush/better-passwords-extension?filter=extension-v*&label=release)](https://github.com/fanckush/better-passwords-extension/releases/latest)
+[![Latest release](https://img.shields.io/github/v/release/fanckush/better-passwords-extension?filter=extension-v*&label=GitHub%20release)](https://github.com/fanckush/better-passwords-extension/releases/latest)
+[![Chrome Web Store](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Ffanckush%2Fbetter-passwords-extension%2Fbadges%2Fchrome.json)][chrome-web-store]
+[![Firefox Add-ons](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Ffanckush%2Fbetter-passwords-extension%2Fbadges%2Ffirefox.json)][firefox-addons]
 [![License: MIT](https://img.shields.io/github/license/fanckush/better-passwords-extension)](LICENSE)
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-informational)](#setup)
 [![Windows 10+](https://img.shields.io/badge/Windows-10%2B-informational)](#on-windows)
 
-**An alternative to Apple's iCloud Passwords extension for Chromium and firefox based browsers**
+**Better password autofill for Chromium and Firefox based browsers. Works with Apple Passwords, Bitwarden and Strongbox (beta).**
 
 ## Why
 
@@ -19,6 +20,8 @@ I am honestly sick of seeing this all the time
 </picture>
 
 also, Apple's extension **doesn't** suggest passwords when signing up!
+
+Better Passwords started as a fix for that, and now brings the same inline menu, password generation and code filling to Bitwarden too. Use one password manager or several at once.
 
 ## Demo
 
@@ -34,23 +37,27 @@ Visit [betterpasswords.app](https://betterpasswords.app) for an interactive dumm
 ## Features
 
 - ✏️ login suggestions
-- 🔐 password generatino on sign-ups
+- 🔐 password generation on sign-ups
 - ⏱️ fill OTP codes
-- ✨ NO MORE 6 DIGIT CODES!! *
+- 💳 fill and save payment cards (Bitwarden)
 - 💾 asks to save/update new logins you type (obviously)
+- 🗂️ Apple Passwords, Bitwarden and Strongbox (beta, Mac), even several at once
+- ✨ NO MORE 6 DIGIT CODES!! (Apple Passwords) *
 - ☁️ generate Hide My Email in email fields (needs iCloud+)
 - 👤 suggest your email addresses from your contact card *
 
 \* Needs [companion Mac app](docs/companion.md)
 
-## Installation
+## Setup
 
 - **Chrome, Arc, Brave, Edge, Vivaldi and other Chromium browsers:** [Chrome Web Store][chrome-web-store]
 - **Firefox and Zen:** [Firefox Add-ons][firefox-addons]
 
 Or manually download `better-passwords-<version>-chrome.zip` from the [latest release](https://github.com/fanckush/better-passwords-extension/releases/latest), unzip it, open `chrome://extensions`, turn on **Developer mode** and choose **Load unpacked**. Manual installs don't support auto updates (similar steps for FF)
 
-### Connect to apple passwords
+Once installed, a setup tab opens and asks which password manager you use. You can add more later from the toolbar popup (**Manage…**).
+
+### Apple Passwords
 
 [Download the optional companion Mac app](https://betterpasswords.app/companion) ([how it works](docs/companion.md)), move it to Applications, open **Better Passwords.app**, and choose **Connect**. It also enables Touch ID and contact email suggestions after you allow the required permissions.
 
@@ -60,11 +67,11 @@ Or run the setup script without the companion app:
 curl -fsSL https://github.com/fanckush/better-passwords-extension/raw/main/scripts/setup-mac.sh | sh
 ```
 
-The script lets the extension reach Apple's built-in password helper. You can find it [here](scripts/setup-mac.sh). To undo use it with `--uninstall`.
+The script writes one small file per browser that lets the extension reach Apple's built-in password helper, and nothing else. [Read it](scripts/setup-mac.sh), or add `-s -- --dry-run` after `sh` to see what it would write without changing anything. To undo, use `-s -- --uninstall`.
 
-The setup connects Chrome, Brave, Edge, Vivaldi, Arc, Dia, Helium, Crest, Ardia, Yab, Search, Chromium, Firefox and Zen. Ardia and Yab can't use Apple Passwords yet: macOS stops them from starting Apple's helper. They'll work as soon as that changes. Using another browser? [Ask for it](https://github.com/fanckush/better-passwords-extension/issues/new?template=browser.yml).
+btwThe setup connects Chrome, Brave, Brave Origin, Edge, Vivaldi, Arc, Dia, Helium, Crest, Ardia, Yab, Stedding, Cra, ego lite, Phi, Comet, Aside, ChatGPT, Search, Orion, Chromium, Firefox and Zen. Yab, Stedding, Cra and ChatGPT can't use Apple Passwords yet: macOS stops them from starting Apple's helper. They'll work as soon as that changes. Using another browser? [Ask for it](https://github.com/fanckush/better-passwords-extension/issues/new?template=browser.yml).
 
-### On Windows
+#### On Windows
 
 #### Chrome with automatic pairing
 
@@ -96,6 +103,20 @@ irm https://github.com/fanckush/better-passwords-extension/raw/main/scripts/setu
 
 The script lets the extension reach the password helper that comes with iCloud for Windows. You can find it [here](scripts/setup-windows.ps1). To undo, download it and run `powershell -ExecutionPolicy Bypass -File setup-windows.ps1 -Uninstall`. It connects Chrome, Edge, Brave, Chromium and Firefox; other Chromium browsers usually read Chrome's setup. The companion app is Mac only, so on Windows you type the 6-digit code once per browser session. Apple's Windows helper doesn't ask for anything before filling, so Better Passwords locks when your PC locks (you can turn that off in the popup). Firefox doesn't tell extensions when the PC locks, so there it stays unlocked until you click Lock or quit Firefox.
 
+### Bitwarden
+
+Choose **Bitwarden** in the setup tab, pick your server (bitwarden.com, bitwarden.eu, or self-hosted with its address) and sign in with your email and master password. If your account uses two-step login, enter the code from your authenticator app or email. Other two-step methods aren't supported yet.
+
+After that, unlock with your master password from the toolbar popup. Better Passwords keeps your vault encrypted on your device, like Bitwarden's own extension does, and locks when you quit the browser or your computer locks (you can change both in the popup). What it sends to your Bitwarden server is in [PRIVACY.md](PRIVACY.md), and how it keeps your vault key safe is in the [threat model](docs/threat-model.md#bitwarden).
+
+### Strongbox (beta)
+
+On a Mac with [Strongbox](https://strongboxsafe.com) Pro, turn on **Browser AutoFill** in Strongbox's settings, and **AutoFill** for each database you want to use. Then choose **Strongbox** in the setup tab: the [companion Mac app](https://betterpasswords.app/companion) connects this browser to Strongbox. Each database shows as its own account.
+
+Strongbox stays in charge: you unlock in its own window, it locks by its own settings, and nothing of your vault is kept in the browser. New logins are saved to Strongbox; a changed password can't be updated from the browser, so you copy it and paste it in Strongbox. This is new and hasn't been tried with every Strongbox setup yet: if something doesn't work, please [open an issue](https://github.com/fanckush/better-passwords-extension/issues). How it works is in [docs/strongbox.md](docs/strongbox.md).
+
+Using another password manager? [Ask for it](https://github.com/fanckush/better-passwords-extension/issues/new?template=password-manager.yml).
+
 ## Contributing
 
 Contributions are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers setup (Bun), tests, and how to try changes against the real helper. Please report security issues privately, as described in [SECURITY.md](SECURITY.md).
@@ -116,4 +137,4 @@ Thanks to the authors of the following projects for inspiring me to build this:
 [chrome-web-store]: https://chromewebstore.google.com/detail/better-passwords/ocongmkplhijgajnipnhhggfcjfdilgj
 [firefox-addons]: https://addons.mozilla.org/firefox/addon/better-passwords/
 
-> Not affiliated with or endorsed by Apple Inc. "Apple" and "iCloud" are trademarks of Apple Inc.
+> Not affiliated with or endorsed by Apple Inc., Bitwarden, Inc. or Strongbox. "Apple" and "iCloud" are trademarks of Apple Inc. "Bitwarden" is a trademark of Bitwarden, Inc. "Strongbox" is a trademark of its owner.

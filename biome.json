@@ -1,12 +1,19 @@
 {
-  "$schema": "https://biomejs.dev/schemas/2.5.15/schema.json",
+  "$schema": "https://biomejs.dev/schemas/2.6.10/schema.json",
   "vcs": {
     "enabled": true,
     "clientKind": "git",
     "useIgnoreFile": true
   },
   "files": {
-    "includes": ["**", "!**/.output", "!**/.wxt", "!**/*.svg", "!apps/extension/src/passwords/site-rules.json"]
+    "includes": [
+      "**",
+      "!**/.output",
+      "!**/.wxt",
+      "!**/*.svg",
+      "!apps/extension/src/passwords/site-rules.json",
+      "!apps/extension/test/fixtures/plaid/*.html"
+    ]
   },
   "formatter": {
     "indentStyle": "space",
@@ -54,5 +61,10 @@
         }
       }
     }
-  ]
+  ],
+  "markdown": {
+    "formatter": {
+      "enabled": false
+    }
+  }
 }

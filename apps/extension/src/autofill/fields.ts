@@ -1,33 +1,68 @@
 // Decides which inputs get the inline menu, and which kind. Conservative on purpose: a menu on a
 // search box is noise, and suggesting saved logins on a sign-up form, or a new password on a login
 // form, would be wrong. Any other email field (a newsletter, a contact form) gets email suggestions.
-// A field asking for a sign-in's verification code gets the codes saved in Apple Passwords.
+// A field asking for a sign-in's verification code gets the codes saved in Apple Passwords. A payment
+// form's fields get the saved cards (see card-fields.ts).
+
+import { type FormWords, keepsBrowserOut, passwordFields } from "./autofill-blockers.ts";
+import { isReadOnly, pageAutocomplete } from "./browser-lists.ts";
+import { cardPart } from "./card-fields.ts";
+import {
+  EMAIL,
+  MAYBE_CODE,
+  NEWSLETTER,
+  NOT_CODE,
+  ONE_TIME_CODE,
+  OPTIONAL,
+  PASSWORD,
+  PASSWORD_RESET,
+  PERSON_NAME,
+  SEARCH,
+  SIGN_IN,
+  SIGN_UP,
+  USERNAME,
+} from "./lexicon/index.ts";
+import { componentOf, composedClosest, composedParent, deepQueryAll, formOf, namesOf } from "./shadow.ts";
 
 /**
  * "login": fill a saved login. "new-password": suggest a strong password. "email": suggest an email.
- * "one-time-code": fill a verification code.
+ * "one-time-code": fill a verification code. "card": fill a payment card.
  */
-export type FieldKind = "login" | "new-password" | "email" | "one-time-code";
+export type FieldKind = "login" | "new-password" | "email" | "one-time-code" | "card";
 
-const USERNAME_HINT = /user|login|e-?mail|account|identifier|signin/i;
+// What the page's words say (labels, placeholders, buttons) comes from the lexicon, in every
+// language it has. Its markup is trusted first, and needs no words.
+
 /** A whole name or id for the account, not just an email (a forgot-password form's `name="username"`). */
 const ACCOUNT_NAME = /^(user([_-]?(name|id))?|login([_-]?(name|id))?|identifier|sign[_-]?in)$/i;
-const EMAIL_HINT = /e-?mail/i;
-const SIGNUP_HINT = /sign[\s_-]?up|regist|create[\s_-]?(an[\s_-]?)?account|join|enrol/i;
-const LOGIN_HINT = /sign[\s_-]?in|log[\s_-]?in/i;
-/** A sign-in's password is never optional. */
-const OPTIONAL_HINT = /optional|facultati|opcional|opzionale/i;
-/** A field for the person's name, which only a sign-up asks for. Not "username". */
-const PERSON_NAME = /(full|first|last|given|family|sur|fore)[\s_-]?name|vorname|nachname|pr[ée]nom/i;
-/** A newsletter's sign-up: an email field that never signs in. */
-const NEWSLETTER_HINT = /newsletter|subscri|abonn/i;
-/** A link to reset a forgotten password: the page signs in. */
-const PASSWORD_RESET = /forg[eo]t|reset|vergessen|oubli|olvid/i;
+/** Where a link to reset a forgotten password goes, in any language: "/forgot-password", "/findpwd". */
+const PASSWORD_RESET_URL = /forg[eo]t|reset|recover|lost.?pass|(find|get).?(pwd|pass)|(pwd|pass(word)?).?(find|back)/i;
+
+/**
+ * The field's labels, and a label for a wrapper around it that holds no other field (Supabase's
+ * "Authentication code" names the div its input sits in).
+ */
+function labelsOf(el: HTMLInputElement): HTMLLabelElement[] {
+  const labels = Array.from(el.labels ?? []);
+  let scope = composedParent(el);
+  for (let depth = 0; scope && depth < 3; depth++, scope = composedParent(scope)) {
+    if (deepQueryAll(scope, "input, select, textarea").length > 1) break;
+    if (scope.id) {
+      const root = scope.getRootNode() as Document | ShadowRoot;
+      labels.push(...root.querySelectorAll<HTMLLabelElement>(`label[for="${CSS.escape(scope.id)}"]`));
+    }
+  }
+  return labels;
+}
 
 function textOf(el: HTMLInputElement): string {
   // the label too: some fields say what they are nowhere else (no name, a generated id)
-  const labels = Array.from(el.labels ?? [], (label) => label.textContent ?? "");
-  return [el.name, el.id, el.getAttribute("aria-label") ?? "", el.placeholder, ...labels].join(" ");
+  const labels = labelsOf(el).map((label) => label.textContent ?? "");
+  const host = componentOf(el);
+  const hostText = host
+    ? ["name", "id", "label", "aria-label", "placeholder"].map((name) => host.getAttribute(name) ?? "")
+    : [];
+  return [el.name, el.id, el.getAttribute("aria-label") ?? "", el.placeholder, ...labels, ...hostText].join(" ");
 }
 
 /** Typed as an email, or asking for the email keyboard (a text field that takes an email). */
@@ -40,18 +75,9 @@ function asksForEmail(el: HTMLInputElement): boolean {
  * which would otherwise pass for an email field.
  */
 function isSearchBox(el: HTMLInputElement): boolean {
-  if (/search/.test(el.autocomplete.toLowerCase()) || el.getAttribute("role") === "searchbox") return true;
-  return el.closest("search, [role=search]") !== null || /search/i.test(textOf(el));
+  if (/search/.test(autocompleteOf(el)) || el.getAttribute("role") === "searchbox") return true;
+  return composedClosest(el, "search, [role=search]") !== null || SEARCH.test(textOf(el));
 }
-
-/** Says it wants a sign-in's verification code, whatever the field looks like. */
-const CODE_LABEL =
-  /one[\s_-]?time|(?<![a-z])(t?otp|2fa|mfa)(?![a-z])|two[\s_-]?(factor|step)|2[\s_-]?step|verification|authenticat(ion|or)|security[\s_-]?code|passcode/i;
-/** Might be a verification code, if the field also takes a short number. Names use _ and - too. */
-const MAYBE_CODE_LABEL = /(?<![a-z])code(?![a-z])|verify|token/i;
-/** Codes of other kinds: payment cards, addresses, phones, offers, captchas, recovery codes. */
-const NOT_CODE_LABEL =
-  /card|cvc|cvv|csc|post(al)?[\s_-]?code|zip|phone|mobile|promo|coupon|voucher|gift|referral|invit|discount|area[\s_-]?code|country|captcha|recovery|backup/i;
 
 /** Inputs a code goes into: text-like, or typed as a number. */
 function takesCode(el: HTMLInputElement): boolean {
@@ -73,13 +99,23 @@ function asksForShortNumber(el: HTMLInputElement): boolean {
 /** The page says it's asking for a code: its title or headings, as on a two-factor step. */
 function pageAsksForCode(doc: Document): boolean {
   const headings = Array.from(doc.querySelectorAll("h1, h2, h3"), (h) => h.textContent ?? "");
-  return CODE_LABEL.test([doc.title, ...headings].join(" "));
+  return ONE_TIME_CODE.test([doc.title, ...headings].join(" "));
 }
 
 /** On a payment form any short code is a card's (its CVC), never a sign-in's. */
 function inPaymentForm(el: HTMLInputElement): boolean {
-  const scope = el.form ?? el.ownerDocument;
-  return Array.from(scope.querySelectorAll("input")).some((input) => /\bcc-/.test(input.autocomplete.toLowerCase()));
+  const scope = formOf(el) ?? el.ownerDocument;
+  return deepQueryAll<HTMLInputElement>(scope, "input").some((input) => /\bcc-/.test(autocompleteOf(input)));
+}
+
+/**
+ * A box for one character of a code: `maxlength="1"`, or, as on Ticketcorner, no `maxlength` but
+ * one character wide and allowing a single digit.
+ */
+function isOneCharBox(el: HTMLInputElement): boolean {
+  if (el.maxLength === 1) return true;
+  if (el.maxLength > 1) return false;
+  return el.size === 1 && /^(\\d|\[0-9\])$/.test(el.getAttribute("pattern") ?? "");
 }
 
 /**
@@ -87,11 +123,11 @@ function inPaymentForm(el: HTMLInputElement): boolean {
  * one-character inputs under its parent or a close ancestor. Otherwise just `el`.
  */
 export function oneTimeCodeGroup(el: HTMLInputElement): HTMLInputElement[] {
-  if (el.maxLength !== 1) return [el];
-  let scope: HTMLElement | null = el.parentElement;
-  for (let depth = 0; scope && depth < 3; depth++, scope = scope.parentElement) {
-    const boxes = Array.from(scope.querySelectorAll("input")).filter(
-      (input) => input.maxLength === 1 && takesCode(input) && !input.disabled && !input.readOnly,
+  if (!isOneCharBox(el)) return [el];
+  let scope = composedParent(el);
+  for (let depth = 0; scope && depth < 3; depth++, scope = composedParent(scope)) {
+    const boxes = deepQueryAll<HTMLInputElement>(scope, "input").filter(
+      (input) => isOneCharBox(input) && takesCode(input) && !input.disabled && !input.readOnly,
     );
     if (boxes.length >= 4 && boxes.length <= 8) return boxes;
   }
@@ -102,48 +138,107 @@ export function oneTimeCodeGroup(el: HTMLInputElement): HTMLInputElement[] {
 export function isOneTimeCodeField(el: HTMLInputElement): boolean {
   if (!takesCode(el)) return false;
   if (tokens(el).includes("one-time-code")) return true;
-  if (/cc-|address|tel|postal|email|username|password/.test(el.autocomplete.toLowerCase())) return false;
-  if (NOT_CODE_LABEL.test(textOf(el)) || isSearchBox(el) || inPaymentForm(el)) return false;
+  if (/cc-|address|tel|postal|email|username|password/.test(autocompleteOf(el))) return false;
+  if (NOT_CODE.test(textOf(el)) || isSearchBox(el) || inPaymentForm(el)) return false;
   if (oneTimeCodeGroup(el).length > 1) return true;
   const text = textOf(el);
-  if (CODE_LABEL.test(text)) return true;
+  if (ONE_TIME_CODE.test(text)) return true;
   if (!asksForShortNumber(el)) return false;
-  return MAYBE_CODE_LABEL.test(text) || pageAsksForCode(el.ownerDocument);
+  return MAYBE_CODE.test(text) || pageAsksForCode(el.ownerDocument);
 }
 
 function isTextLike(el: HTMLInputElement): boolean {
   return ["text", "email", "tel", ""].includes(el.type);
 }
 
-function tokens(el: HTMLInputElement): string[] {
-  return el.autocomplete.toLowerCase().split(/\s+/);
+/** An email or username field. Not a password shown as text. */
+function isAccountField(el: HTMLInputElement): boolean {
+  if (!isTextLike(el)) return false;
+  const text = textOf(el);
+  return !PASSWORD.test(text) && (asksForEmail(el) || USERNAME.test(text));
 }
 
-function passwordFields(scope: ParentNode): HTMLInputElement[] {
-  return Array.from(scope.querySelectorAll("input")).filter((input) => input.type === "password");
+/** What the form's submit button says, if it has one. */
+function submitLabel(scope: HTMLFormElement | Document): string {
+  const submit =
+    scope instanceof HTMLFormElement
+      ? deepQueryAll<HTMLElement>(scope, "button:not([type]), button[type=submit], input[type=submit]")[0]
+      : undefined;
+  return submit ? buttonLabel(submit) : "";
+}
+
+/**
+ * Signs in by its own word: its submit button says so, or it links to resetting a forgotten
+ * password. A "Sign in with Google" button next to a sign-up's "Create account" doesn't count.
+ */
+function saysItSignsIn(scope: HTMLFormElement | Document): boolean {
+  return SIGN_IN.test(submitLabel(scope)) || offersPasswordReset(scope);
+}
+
+/**
+ * Signs in for sure: its submit button says so, or a link in it goes to resetting a forgotten
+ * password (a link: a reset form's own button may say "Reset password").
+ */
+function surelySignsIn(form: HTMLFormElement): boolean {
+  return SIGN_IN.test(submitLabel(form)) || linksToPasswordReset(form);
+}
+
+const FORM_WORDS: FormWords = { isAccountField, saysItSignsIn, surelySignsIn };
+
+/**
+ * The page's autocomplete for `el`, lowercased. Without a `new-password` a sign-in form puts there
+ * only to keep the browser out (see autofill-blockers.ts).
+ */
+function autocompleteOf(el: HTMLInputElement): string {
+  const value = pageAutocomplete(el).toLowerCase();
+  if (!value.includes("new-password") || !keepsBrowserOut(el, FORM_WORDS)) return value;
+  return value.replace(/\bnew-password\b/g, "").trim();
+}
+
+function tokens(el: HTMLInputElement): string[] {
+  return autocompleteOf(el).split(/\s+/);
 }
 
 function ownText(form: HTMLFormElement): string {
   return [form.id, form.name, form.getAttribute("action") ?? "", form.className].join(" ");
 }
 
+/**
+ * What a button says. A component's button shows the component's own text through a slot, which
+ * isn't the button's: that text is the component's.
+ */
+function buttonLabel(button: HTMLElement): string {
+  if (button instanceof HTMLInputElement) return button.value;
+  const text = button.textContent?.trim() ?? "";
+  const root = button.getRootNode();
+  return text || !(root instanceof ShadowRoot) ? text : (root.host.textContent?.trim() ?? "");
+}
+
 function buttonText(form: HTMLFormElement): string {
-  return Array.from(form.querySelectorAll<HTMLElement>("button, input[type=submit]"))
-    .map((b) => (b instanceof HTMLInputElement ? b.value : (b.textContent ?? "")))
-    .join(" ");
+  return deepQueryAll<HTMLElement>(form, "button, input[type=submit]").map(buttonLabel).join(" ");
+}
+
+/**
+ * Named for signing in and for creating an account, with buttons that say neither: one form for
+ * both, which can't tell (OpenAI's posts to "/log-in-or-create-account").
+ */
+function namedForBoth(form: HTMLFormElement): boolean {
+  const own = ownText(form);
+  const buttons = buttonText(form);
+  return SIGN_IN.test(own) && SIGN_UP.test(own) && !SIGN_IN.test(buttons) && !SIGN_UP.test(buttons);
 }
 
 /** A form that creates an account, judged by its own attributes and its submit buttons. */
 function looksLikeSignup(form: HTMLFormElement | null): boolean {
-  if (!form) return false;
+  if (!form || namedForBoth(form)) return false;
   const buttons = buttonText(form);
-  return SIGNUP_HINT.test(`${ownText(form)} ${buttons}`) && !LOGIN_HINT.test(buttons);
+  return SIGN_UP.test(`${ownText(form)} ${buttons}`) && !SIGN_IN.test(buttons);
 }
 
 /** A form that signs in, judged the same way (a sign-in's first step, before the password). */
 function looksLikeLogin(form: HTMLFormElement | null): boolean {
-  if (!form) return false;
-  return LOGIN_HINT.test(`${ownText(form)} ${buttonText(form)}`);
+  if (!form || namedForBoth(form)) return false;
+  return SIGN_IN.test(`${ownText(form)} ${buttonText(form)}`);
 }
 
 /**
@@ -151,9 +246,10 @@ function looksLikeLogin(form: HTMLFormElement | null): boolean {
  * around it holding another field (not the whole page: a profile's name fields are no sign-up).
  */
 function fieldsAround(el: HTMLInputElement): HTMLInputElement[] {
-  if (el.form) return Array.from(el.form.querySelectorAll("input"));
-  for (let scope = el.parentElement; scope && scope !== el.ownerDocument.body; scope = scope.parentElement) {
-    const inputs = Array.from(scope.querySelectorAll("input")).filter((input) => input.type !== "hidden");
+  const form = formOf(el);
+  if (form) return deepQueryAll<HTMLInputElement>(form, "input");
+  for (let scope = composedParent(el); scope && scope !== el.ownerDocument.body; scope = composedParent(scope)) {
+    const inputs = deepQueryAll<HTMLInputElement>(scope, "input").filter((input) => input.type !== "hidden");
     if (inputs.length > 1) return inputs;
   }
   return [el];
@@ -172,25 +268,38 @@ export function isNewPasswordField(el: HTMLInputElement): boolean {
   const autocomplete = tokens(el);
   if (autocomplete.includes("new-password")) return true;
   if (autocomplete.includes("current-password")) return false;
-  const scope = el.form ?? el.ownerDocument;
+  const scope = formOf(el) ?? el.ownerDocument;
   const all = passwordFields(scope);
   const marked = all.some((input) => tokens(input).includes("current-password"));
   // two password fields: password and confirmation; three: current, new and confirmation
   if (all.length === 2 && !marked) return true;
   if (all.length >= 3) return all.indexOf(el) > 0;
   // a sign-up's too: an optional password, or one asked for along with the person's name
-  if (OPTIONAL_HINT.test(textOf(el)) || fieldsAround(el).some(isPersonNameField)) return true;
-  return looksLikeSignup(el.form);
+  if (OPTIONAL.test(textOf(el)) || fieldsAround(el).some(isPersonNameField)) return true;
+  return looksLikeSignup(formOf(el));
 }
 
 export function isPasswordField(el: HTMLInputElement): boolean {
   return el.type === "password" && !isNewPasswordField(el);
 }
 
-/** The page links to resetting a forgotten password, as sign-in pages do. */
-function offersPasswordReset(doc: Document): boolean {
-  return Array.from(doc.querySelectorAll<HTMLElement>("a, button")).some((el) =>
-    PASSWORD_RESET.test(el.textContent ?? ""),
+/**
+ * The page (or form) links to resetting a forgotten password, as sign-in pages do: by where the
+ * link goes, whatever language it's in, or by what it says.
+ */
+function offersPasswordReset(scope: ParentNode): boolean {
+  return (
+    linksToPasswordReset(scope) ||
+    deepQueryAll<HTMLElement>(scope, "button").some((button) => PASSWORD_RESET.test(buttonLabel(button)))
+  );
+}
+
+/** A link in `scope` goes to resetting a forgotten password, by where it goes or what it says. */
+function linksToPasswordReset(scope: ParentNode): boolean {
+  return deepQueryAll<HTMLAnchorElement>(scope, "a").some(
+    (link) =>
+      // the link's path and query, not its host, which may say anything
+      PASSWORD_RESET_URL.test(`${link.pathname}${link.search}`) || PASSWORD_RESET.test(link.textContent ?? ""),
   );
 }
 
@@ -201,7 +310,7 @@ function offersPasswordReset(doc: Document): boolean {
  */
 export function isUnsurePasswordField(el: HTMLInputElement): boolean {
   if (!isPasswordField(el) || tokens(el).includes("current-password")) return false;
-  return !looksLikeLogin(el.form) && !offersPasswordReset(el.ownerDocument);
+  return !looksLikeLogin(formOf(el)) && !offersPasswordReset(el.ownerDocument);
 }
 
 /** A password field a new password may go into: a sign-up's, or one that might be. */
@@ -210,8 +319,8 @@ export function mayTakeNewPassword(el: HTMLInputElement): boolean {
 }
 
 function inSignupForm(el: HTMLInputElement): boolean {
-  const scope = el.form ?? el.ownerDocument;
-  return passwordFields(scope).some(isNewPasswordField) || looksLikeSignup(el.form);
+  const form = formOf(el);
+  return passwordFields(form ?? el.ownerDocument).some(isNewPasswordField) || looksLikeSignup(form);
 }
 
 /**
@@ -221,18 +330,19 @@ function inSignupForm(el: HTMLInputElement): boolean {
  */
 export function maySignIn(el: HTMLInputElement): boolean {
   if (inSignupForm(el)) return false;
-  const form = el.form ? `${ownText(el.form)} ${buttonText(el.form)}` : "";
-  return !NEWSLETTER_HINT.test(`${textOf(el)} ${form}`);
+  const form = formOf(el);
+  const formText = form ? `${ownText(form)} ${buttonText(form)}` : "";
+  return !NEWSLETTER.test(`${textOf(el)} ${formText}`);
 }
 
 function hasPasswordFieldNearby(el: HTMLInputElement): boolean {
-  const scope = el.form ?? el.ownerDocument;
+  const scope = formOf(el) ?? el.ownerDocument;
   return passwordFields(scope).some((input) => isPasswordField(input));
 }
 
 function isEmailLike(el: HTMLInputElement): boolean {
   const autocomplete = tokens(el);
-  return asksForEmail(el) || autocomplete.includes("email") || EMAIL_HINT.test(textOf(el));
+  return asksForEmail(el) || autocomplete.includes("email") || EMAIL.test(textOf(el));
 }
 
 /**
@@ -241,23 +351,29 @@ function isEmailLike(el: HTMLInputElement): boolean {
  */
 export function isUsernameField(el: HTMLInputElement): boolean {
   if (!isTextLike(el)) return false;
-  const autocomplete = el.autocomplete.toLowerCase();
+  const autocomplete = autocompleteOf(el);
   if (/one-time-code|new-password|cc-|address|search/.test(autocomplete)) return false;
   if (tokens(el).includes("username")) return true;
   if (!hasPasswordFieldNearby(el)) {
     // the whole name or id only: "user[first_name]" or a label saying "Username" is no account field
-    if (ACCOUNT_NAME.test(el.name) || ACCOUNT_NAME.test(el.id)) return true;
-    return isEmailLike(el) && looksLikeLogin(el.form);
+    const namedForAccount = namesOf(el)
+      .split(" ")
+      .some((name) => ACCOUNT_NAME.test(name));
+    if (namedForAccount) return true;
+    // not a newsletter's, whose button may say the same ("Anmelden" subscribes in German too)
+    return isEmailLike(el) && looksLikeLogin(formOf(el)) && maySignIn(el);
   }
-  return autocomplete.includes("email") || asksForEmail(el) || USERNAME_HINT.test(textOf(el));
+  return autocomplete.includes("email") || asksForEmail(el) || USERNAME.test(textOf(el));
 }
 
 export function fieldKind(target: EventTarget | null): FieldKind | undefined {
-  if (!(target instanceof HTMLInputElement) || target.disabled || target.readOnly) return undefined;
+  if (!(target instanceof HTMLInputElement) || target.disabled || isReadOnly(target)) return undefined;
+  // first: a card's security code may be a password field, and is never a sign-in's code
+  if (cardPart(target)) return "card";
   if (target.type === "password") return isNewPasswordField(target) ? "new-password" : "login";
   if (isOneTimeCodeField(target)) return "one-time-code";
   if (!isTextLike(target)) return undefined;
-  if (/one-time-code|cc-|address/.test(target.autocomplete.toLowerCase()) || isSearchBox(target)) return undefined;
+  if (/one-time-code|cc-|address/.test(autocompleteOf(target)) || isSearchBox(target)) return undefined;
   // on a sign-up form, the email field gets email suggestions instead of saved logins
   if (inSignupForm(target)) return isEmailLike(target) ? "email" : undefined;
   if (isUsernameField(target)) return "login";

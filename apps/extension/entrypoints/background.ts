@@ -1,237 +1,236 @@
-import type { ApplePasswordsClient, OneTimeCode } from "@app/protocol";
-import type { ScriptPublicPath } from "wxt/utils/inject-script";
+import { APPLE_PROVIDER, appleDefaultSettings } from "@/src/accounts/apple/account.ts";
+import { createAppleAccount } from "@/src/accounts/apple/index.ts";
+import {
+  BITWARDEN_PROVIDER,
+  BitwardenAccount,
+  createBitwardenAccount,
+  type TouchIdKeeper,
+} from "@/src/accounts/bitwarden/index.ts";
+import { localizeBitwarden } from "@/src/accounts/bitwarden/words.ts";
+import { type ProviderId, provider } from "@/src/accounts/providers.ts";
+import {
+  Accounts,
+  type AccountsStore,
+  type Entry,
+  parseRef,
+  type StoredAccount,
+  siteUrl,
+} from "@/src/accounts/registry.ts";
+import { SAVE_KINDS, SAVE_TO_SETTING } from "@/src/accounts/save-to.ts";
+import { createStrongboxLink, strongboxEntry, syncStrongboxAccounts } from "@/src/accounts/strongbox/index.ts";
+import { type Account, type AccountSettings, type AccountState, NO_TAB, type Tab } from "@/src/accounts/types.ts";
+import { HME_CONSENT_PORT, hasHideMyEmailConsent } from "@/src/aliases/icloud/consent.ts";
+import { ICloudAliases } from "@/src/aliases/icloud/provider.ts";
 import type { FieldKind } from "@/src/autofill/fields.ts";
+import { type Caller, callerOf, mayAsk } from "@/src/background/access.ts";
+import { BankConnections } from "@/src/background/bank-connections.ts";
+import { injectContentScripts, manifestMatches, registerContentScripts } from "@/src/background/content-scripts.ts";
+import { hostPattern, InsecureHosts } from "@/src/background/insecure-hosts.ts";
+import { MenuNonces } from "@/src/background/menu-nonces.ts";
+import { CANT_UNLOCK, MenuOffers, unlockable } from "@/src/background/menu-offers.ts";
+import { TabMemory } from "@/src/background/tab-memory.ts";
+import { addInsecurePageHint } from "@/src/background/toolbar-hint.ts";
+import { CLEAR_CLIPBOARD_ALARM, CLEAR_CLIPBOARD_MS, clearClipboard } from "@/src/clipboard.ts";
 import { Companion } from "@/src/companion.ts";
-import { BRIDGE_HOST, WINDOWS_PAIRING_FORK } from "@/src/config.ts";
 import { fillCredentials } from "@/src/fill.ts";
-import { hasHideMyEmailConsent } from "@/src/icloud/consent.ts";
-import { HEADER_RULE_ID, HideMyEmail, headerRule, ICloudError } from "@/src/icloud/hide-my-email.ts";
+import { t } from "@/src/i18n.ts";
 import {
   type AutofillStatus,
-  CONTENT_SCRIPT_REQUESTS,
-  type ContactEmailsState,
+  BANK_CONNECTION_NOW,
+  type BitwardenSignInStep,
   type ContentMessage,
-  defaultSettings,
-  type EmailSuggestions,
+  DEFAULT_SETTINGS,
   type Envelope,
-  type GeneratedPasswords,
-  type HideMyEmailState,
+  LEGACY_ACCOUNT_SETTINGS,
+  type MenuHostEvent,
+  type MenuHostOp,
   type MenuMessage,
   type NewPasswordContext,
   type NewPasswordResult,
-  type OneTimeCodesResult,
+  POPUP_PORT,
   type Request,
   type Settings,
+  type SignInFor,
   type SignInState,
   type Status,
 } from "@/src/messages.ts";
-import { PortTransport } from "@/src/native/port-transport.ts";
-import {
-  allowsSpecialCharacters,
-  generatePassword,
-  PasswordRulesError,
-  type Suggestion,
-} from "@/src/passwords/generate.ts";
-import { oneTimeCodeId, oneTimeCodeViews } from "@/src/passwords/one-time-codes.ts";
-import { withSiteRules } from "@/src/passwords/site-rules.ts";
-import { waitForLogin } from "@/src/passwords/wait-for-login.ts";
+import { PasskeyCards } from "@/src/passkeys/cards.ts";
+import { PasskeyRequests } from "@/src/passkeys/requests.ts";
+import { usePasskeyScripts } from "@/src/passkeys/scripts.ts";
+import type { Suggestion } from "@/src/passwords/generate.ts";
 import { platform } from "@/src/platform.ts";
-import { Session } from "@/src/session/session.ts";
+import { isSameSiteFrame } from "@/src/same-site-frame.ts";
+import { Saving } from "@/src/saving/plan.ts";
+import { SaveCards } from "@/src/saving/save-cards.ts";
 import { toolbarAction } from "@/src/toolbar.ts";
 import { PendingUpdate } from "@/src/updates.ts";
-import { fillableUrl, frameOriginToFill, isAppleSignInFrame, sameFillableOrigin } from "@/src/url-policy.ts";
-import { WindowsPairing, WindowsPairingError } from "@/src/windows-pairing.ts";
+import { allowableHost, fillableUrl, frameOriginToFill, isInsecure } from "@/src/url-policy.ts";
+import { AutomaticPairing } from "@/src/windows-pairing.ts";
 
 const KEEP_ALIVE = "keep-alive";
 
-/**
- * A tab id for our own lookups. Around a save the helper sends the real tab unrequested updates
- * that list no logins; replies echo the tab id, so these can't be mistaken for ours.
- */
-const PROBE_TAB = { tabId: 2 ** 31 - 1, frameId: 0 };
-
-/** A generated password filled into a tab, until Apple Passwords has it. */
-interface GeneratedLogin {
-  hostname: string;
-  password: string;
-  /** Saved with this username when the form has none (see GeneratedPasswords.account). */
-  account?: string;
-  /** "unsaved": not asked yet, or the user declined; "saving": macOS's prompt is up. */
-  state: "unsaved" | "saving" | "saved";
-  /** The username it was (or is being) saved with. */
-  username?: string;
-  /** The username in the form, as the user types it. */
-  formUsername: string;
-  /** Whether Apple Passwords was asked already: once per generated password. */
-  asked: boolean;
-  /** The frame it was filled in. */
-  frameId: number;
-}
-
-/** A login sent with a form (not a generated one), until the page moves on and it's saved (or dropped). */
-interface SentLogin {
-  hostname: string;
-  password: string;
-  /** The account to save it as: its spelling in Apple Passwords if saved there; undefined when unknown. */
-  saveAs: Promise<string | undefined>;
-  /** The page is being asked whether the sign-in went through (the field went away while the tab navigated). */
-  checking: boolean;
-  /** The frame it was sent from. */
-  frameId: number;
-}
-
-/** How long a sent login waits for the page to move on before it's forgotten. */
-const SENT_LOGIN_MS = 60_000;
+/** Apple Passwords' account, which every install starts with (see Accounts). */
+const APPLE_ACCOUNT = "apple";
 
 /**
- * Tabs showing Apple's sign-in frame on another Apple site, with the frame's address. Those tabs are
- * filled for the frame: it's the frame that gets the password, and the frame's site it's saved for.
+ * A Bitwarden account's options until the user changes them. It gives out passwords without
+ * asking once unlocked, so it locks with the computer. Touch ID is turned on in the popup, while
+ * unlocked: it needs the account's key.
  */
-const appleSignIns = new Map<number, URL>();
+const BITWARDEN_DEFAULTS: AccountSettings = {
+  lockOnScreenLock: true,
+  touchId: false,
+  lockAfterMinutes: 0,
+  passkeys: true,
+};
+
+/**
+ * Tabs whose sign-in is in a frame on another host of the page's site (see isSameSiteFrame), with
+ * the frame's address, from when the frame last asked until the page's own fields do. Those tabs are
+ * filled for the frame: it's the frame that gets the password, and the frame's host it's saved for.
+ */
+const signInFrames = new Map<number, URL>();
 
 export default defineBackground(() => {
-  // macOS kills Apple's helper in browsers Apple doesn't allow, and every try leaves a crash report
-  // on the Mac. So a blocked browser tries once per launch, plus whenever the user asks (the session
-  // refuses otherwise). Workers restart often, so it's remembered for the browser session.
-  const HELPER_BLOCKED = "helperBlocked";
-  const session = new Session({
-    openTransport: () => new PortTransport(BRIDGE_HOST),
-    browserName: import.meta.env.FIREFOX ? "Firefox" : "Chrome",
-    blockedEarlier: async () => {
-      const stored = (await browser.storage.session.get(HELPER_BLOCKED))[HELPER_BLOCKED];
-      return typeof stored === "string" ? stored : undefined;
-    },
-  });
+  localizeBitwarden();
   // the companion app is Mac only; elsewhere it's never asked, nor offered
   const companion = new Companion(undefined, undefined, async () => (await platform()) === "mac");
-  const windowsPairing = new WindowsPairing();
-  const autoPairOnWindows = platform().then(
-    (os) => WINDOWS_PAIRING_FORK && !import.meta.env.FIREFOX && os === "windows",
-  );
-  const manualLockKey = "windowsPairingManuallyLocked";
-  let manuallyLocked = false;
-  const restoreManualLock = autoPairOnWindows.then(async (enabled) => {
-    if (enabled) manuallyLocked = (await browser.storage.session.get(manualLockKey))[manualLockKey] === true;
-  });
-  // Share the attempt with requests arriving while pairing. Keep its result for this connection
-  // so a missing companion or an unreadable dialog can't trigger repeated automatic challenges.
-  const automaticAttempts = new WeakMap<object, Promise<void>>();
-  let automaticPairingError: string | undefined;
+  /** What a Bitwarden account asks the companion app for Touch ID. */
+  const touchIdKeeper: TouchIdKeeper = {
+    ready: async () => (await companion.unlockKeysState()) === "ready",
+    keep: (account, key) => companion.keepUnlockKey(account, key),
+    read: (account) => companion.unlockKey(account),
+    forget: (account) => companion.forgetUnlockKey(account),
+  };
 
-  async function connectForUse(options?: { retry?: boolean }) {
-    const client = await session.connect(options);
-    if (!(await autoPairOnWindows)) return;
-    await restoreManualLock;
-    if (manuallyLocked || client.state === "unlocked" || client.state === "closed") return;
-    const revision = session.pairingRevision;
-    if ((await browser.idle.queryState(60)) === "locked" || manuallyLocked) return;
-    const existing = automaticAttempts.get(client);
-    if (existing) return existing;
-    if (session.isUnlocked || session.pairingRevision !== revision || client.hasLiveChallenge) return;
-    automaticPairingError = undefined;
-    const attempt = windowsPairing
-      .unlock(
-        () => session.requestNewCode(revision),
-        (code, challenge) => session.verifyCode(code, challenge),
-      )
-      .catch((error: unknown) => {
-        if (!manuallyLocked && !session.isUnlocked && (error as { code?: string })?.code !== "superseded") {
-          automaticPairingError =
-            error instanceof WindowsPairingError
-              ? error.message
-              : "Automatic pairing couldn't read the code. Enter it manually.";
-        }
-      });
-    automaticAttempts.set(client, attempt);
-    await attempt;
+  /** Each provider's adapter, wired into the browser (src/accounts/providers.ts lists them). */
+  const automaticPairing = new AutomaticPairing();
+  const strongbox = createStrongboxLink();
+  const adapters: Record<ProviderId, (id: string) => Entry | undefined> = {
+    apple: (id) => ({
+      account: createAppleAccount(id, companion, automaticPairing),
+      defaults: async () => appleDefaultSettings(await platform()),
+    }),
+    bitwarden: (id) => {
+      const account = createBitwardenAccount(
+        id,
+        async () => (await accounts.settings(id)).lockAfterMinutes,
+        touchIdKeeper,
+      );
+      // only reads storage: a new worker finds an unlocked vault unlocked still
+      void account.connect().catch(() => {});
+      return { account, defaults: async () => BITWARDEN_DEFAULTS };
+    },
+    // one account per database, which come and go as Strongbox lists them (syncStrongboxAccounts)
+    strongbox: (id) => strongboxEntry(id, strongbox),
+  };
+
+  /** Makes the account a stored entry names (undefined for a provider this version doesn't know). */
+  function accountEntry({ id, provider: name }: Pick<StoredAccount, "id" | "provider">): Entry | undefined {
+    const known = provider(name);
+    return known && adapters[known.id](id);
   }
+
+  const accounts = new Accounts([], accountsStore(), {
+    create: accountEntry,
+    initial: [{ id: APPLE_ACCOUNT, provider: APPLE_PROVIDER }],
+  });
+  // Strongbox's databases as accounts, kept in step with what Strongbox lists, one sync at a time
+  let strongboxSync = Promise.resolve();
+  const syncStrongbox = () => {
+    strongboxSync = strongboxSync.then(() => syncStrongboxAccounts(accounts, strongbox)).catch(() => {});
+    return strongboxSync;
+  };
+  strongbox.onChange(() => void syncStrongbox());
+  void accounts.ready.then(() => strongbox.refresh(true));
+  // where saves go (see plan.ts): the default account per kind of item is the user's pick
+  const saving = new Saving(
+    accounts,
+    async (kind) => (await getSettings())[SAVE_TO_SETTING[kind]] || undefined,
+    // an account whose passkeys the user turned off takes no new ones
+    async (account, kind) => kind !== "passkey" || (await accounts.settings(account.id)).passkeys,
+  );
+  // moves options kept from before accounts existed to the account now, before anything changes them
+  void accounts.views().catch(() => {});
 
   // An open native port keeps the worker alive in Chrome 105+; the alarm is a fallback that
   // wakes it if the browser suspends it anyway. Nothing to do on wake: state lives in memory.
-  session.onChange(({ state }) => {
-    if (state === "unlocked") void browser.alarms.create(KEEP_ALIVE, { periodInMinutes: 0.5 });
-    else if (state === "closed" || state === "disconnected") void browser.alarms.clear(KEEP_ALIVE);
+  accounts.onChange(() => {
+    if (accounts.anyUnlocked) void browser.alarms.create(KEEP_ALIVE, { periodInMinutes: 0.5 });
+    else if (!accounts.busy) void browser.alarms.clear(KEEP_ALIVE);
   });
-  browser.alarms.onAlarm.addListener(() => {});
+  // also when accounts the extension unlocks lock for sitting unused (see AccountSettings.lockAfterMinutes)
+  browser.alarms.onAlarm.addListener(({ name }) => {
+    if (name === CLEAR_CLIPBOARD_ALARM) return void clearClipboard().catch(() => {});
+    for (const account of accounts.unlocked) void account.lockIfIdle?.().catch(() => {});
+  });
 
-  // Open menus asked before an unlock (or a lock) elsewhere, e.g. the code typed into the popup:
-  // tell them, so they show what they would now
-  let unlocked = false;
-  session.onChange(({ state }) => {
-    if ((state === "unlocked") === unlocked) return;
-    unlocked = state === "unlocked";
-    const message: MenuMessage = { type: "session-changed", unlocked };
-    void browser.runtime.sendMessage(message).catch(() => {});
+  /** A username or password was just copied: clear it in a while (a newer copy starts over). */
+  function clearClipboardLater() {
+    void browser.alarms.create(CLEAR_CLIPBOARD_ALARM, { when: Date.now() + CLEAR_CLIPBOARD_MS });
+  }
+
+  // An account unlocked or locked. Locking forgets every generated and sent password, like the
+  // session key. Open menus asked before an unlock (or a lock) elsewhere, e.g. the code typed into
+  // the popup: tell them, so they show what they would now.
+  const unlockedAccounts = new Set<string>();
+  accounts.onChange((account, { state }) => {
+    // only an account that was unlocked locking counts: one that is still locked (or not set up)
+    // reports its state again on every attempt to reach it, which mustn't wipe the passwords
+    // another account just generated
+    if ((state === "unlocked") === unlockedAccounts.has(account.id)) return;
+    if (state === "unlocked") unlockedAccounts.add(account.id);
+    else {
+      unlockedAccounts.delete(account.id);
+      memory.forgetAll();
+    }
+    tellMenus({ type: "accounts-changed", unlocked: accounts.anyUnlocked });
   });
 
   // A new verification code (one that just arrived by SMS, say): open menus and the popup list again
-  const announcing = new WeakSet<object>();
-  session.onChange(async ({ state }) => {
-    if (state !== "unlocked") return;
-    const client = await session.unlockedClient().catch(() => undefined);
-    if (!client || announcing.has(client)) return;
-    announcing.add(client);
-    client.onOneTimeCodeAvailable(() => {
-      const message: MenuMessage = { type: "one-time-codes-changed" };
-      void browser.runtime.sendMessage(message).catch(() => {});
-    });
-  });
+  accounts.onOneTimeCodesChanged(() => tellMenus({ type: "one-time-codes-changed" }));
+  accounts.onLoginsChanged(() => tellMenus({ type: "logins-changed" }));
+  accounts.onCardsChanged(() => tellMenus({ type: "cards-changed" }));
 
-  // Remembered while this browser can't reach Apple's helper, so the first connection after setup
-  // is announced once (by the popup or the setup page), even if the popup closed in between.
+  // Remembered while this browser can't reach an account, so the first connection after setup is
+  // announced once (by the popup or the setup page), even if the popup closed in between.
   const SETUP_PENDING = "setupPending";
-  session.onChange(({ state }) => {
-    if (state === "no-helper") void browser.storage.local.set({ [SETUP_PENDING]: true });
+  // Only Apple's (set up on the computer, by its helper) counts: one signed in to (Bitwarden) or
+  // added from the setup page (Strongbox) has no setup to announce.
+  accounts.onChange((account, { state }) => {
+    if (account.unlock.kind !== "pairing-code") return;
+    if (state === "needs-setup") void browser.storage.local.set({ [SETUP_PENDING]: true });
     else if (state === "unlocked") void browser.storage.local.remove(SETUP_PENDING);
   });
 
-  // Told the Mac app this browser is blocked, so it hears once it isn't any more.
-  const REPORTED_BLOCKED = "reportedBlocked";
+  // An account that can't be used in this browser (for Apple, macOS blocks its helper here) marks
+  // the toolbar button; the popup explains
   const action = toolbarAction();
-  let blocked = false;
-  session.onChange(({ state, error, remembered }) => {
-    if (state === "blocked") {
-      blocked = true;
-      void browser.storage.session.set({ [HELPER_BLOCKED]: error ?? "" }).catch(() => {});
-      void action?.setBadgeText({ text: "!" });
-      void action?.setBadgeBackgroundColor({ color: "#e8a33d" });
-      // a worker that restored it has nothing new to tell
-      if (remembered) return;
-      void companion.reportHelper(true);
-      void browser.storage.local.set({ [REPORTED_BLOCKED]: true });
-      return;
-    }
-    // anything else, even a retry that timed out, isn't macOS blocking the helper
-    if (blocked) {
-      blocked = false;
-      void browser.storage.session.remove(HELPER_BLOCKED).catch(() => {});
-      void action?.setBadgeText({ text: "" });
-    }
-    // only the helper answering shows it isn't blocked any more
-    if (state !== "locked" && state !== "awaiting-code" && state !== "unlocked") return;
-    void browser.storage.local.get(REPORTED_BLOCKED).then(async (stored) => {
-      if (stored[REPORTED_BLOCKED] !== true) return;
-      await companion.reportHelper(false);
-      await browser.storage.local.remove(REPORTED_BLOCKED);
-    });
+  let badged = false;
+  accounts.onChange(() => {
+    const unavailable = accounts.all.some(({ status }) => status.state === "unavailable");
+    if (unavailable === badged) return;
+    badged = unavailable;
+    void action?.setBadgeText({ text: unavailable ? "!" : "" });
+    if (unavailable) void action?.setBadgeBackgroundColor({ color: "#e8a33d" });
   });
 
-  /** Apple's helper comes with macOS and with iCloud for Windows; elsewhere there's nothing to set up. */
-  const supported = platform().then((os) => os !== "other");
-
-  // A fresh install that can't reach the helper yet opens the setup page, so nobody has to find
-  // the toolbar button first; so does one whose helper won't start, which explains it. A computer
-  // that is set up already (a reinstall) sees nothing.
+  // A fresh install that can't reach an account yet opens the setup page (where the user picks a
+  // password manager), so nobody has to find the toolbar button first; so does one that can't be
+  // used here, which explains it. A computer that is set up already (a reinstall) sees nothing.
+  async function connectApple() {
+    if (!(await automaticPairing.enabled)) return;
+    await accounts.ready;
+    await accounts.all
+      .find((account) => account.provider === APPLE_PROVIDER)
+      ?.connect()
+      .catch(() => {});
+  }
+  browser.runtime.onStartup.addListener(connectApple);
   browser.runtime.onInstalled.addListener(async ({ reason }) => {
-    if (reason !== "install" && !(await autoPairOnWindows)) return;
-    if (!(await supported)) return;
-    await connectForUse().catch(() => {});
-    if (reason === "install" && (session.status.state === "no-helper" || session.status.state === "blocked")) {
-      await openSetupPage();
-    }
-  });
-  browser.runtime.onStartup.addListener(async () => {
-    if (await autoPairOnWindows) await connectForUse().catch(() => {});
+    if (reason !== "install") return connectApple();
+    await accounts.connect(["offline", "needs-setup"]);
+    if (!accounts.all.every(unlockable)) await openSetupPage();
   });
 
   function openSetupPage() {
@@ -242,42 +241,67 @@ export default defineBackground(() => {
   // session ends, or when the user asks in the popup. One waiting a day takes the user's next break
   // (Firefox on macOS reports no screen lock, so an hour away counts too).
   const updates = new PendingUpdate({
-    busy: () => session.status.state === "unlocked" || session.status.state === "awaiting-code",
+    busy: () => accounts.busy,
     restart: () => browser.runtime.reload(),
   });
   browser.runtime.onUpdateAvailable.addListener(({ version }) => updates.available(version));
-  session.onChange(() => updates.applyIfHarmless());
+  accounts.onChange(() => updates.applyIfHarmless());
   browser.idle.setDetectionInterval(60 * 60);
 
   browser.idle.onStateChanged.addListener(async (state) => {
-    if (state === "active") {
-      if (await autoPairOnWindows) await connectForUse().catch(() => {});
-      return;
+    if (state === "active") return connectApple();
+    if (updates.overdue) return accounts.lock();
+    if (state !== "locked") return;
+    for (const account of accounts.all) {
+      if (account.locksOnItsOwn) continue;
+      if ((await accounts.settings(account.id)).lockOnScreenLock) accounts.lock(account.id);
     }
-    if (updates.overdue) session.lock();
-    else if (state === "locked" && (await getSettings()).lockOnScreenLock) session.lock();
   });
 
   // Chromium leaves open tabs without the content script after an update; Firefox injects it itself.
   // The old copy notices the new one and gets out of the way (WXT's ContentScriptContext).
+  // Chromium: the toolbar icon points to the popup on local http sign-in pages (docs/local-http.md)
+  if (!import.meta.env.FIREFOX) {
+    browser.runtime.onInstalled.addListener(() => void addInsecurePageHint().catch(() => {}));
+  }
+
   browser.runtime.onInstalled.addListener(async ({ reason }) => {
     if (reason !== "update" || import.meta.env.FIREFOX) return;
-    for (const script of browser.runtime.getManifest().content_scripts ?? []) {
-      const tabs = await browser.tabs.query({ url: script.matches ?? [] });
-      for (const { id } of tabs) {
-        if (id === undefined) continue;
-        void browser.scripting
-          .executeScript({ target: { tabId: id, allFrames: true }, files: (script.js ?? []) as ScriptPublicPath[] })
-          .catch(() => {});
-      }
-    }
+    await insecureHosts.ready;
+    await injectContentScripts([...manifestMatches(), ...insecureHosts.patterns()]);
   });
+
+  // Local http hosts the user allowed filling on, from the popup (docs/local-http.md)
+  const insecureHosts = new InsecureHosts({
+    load: async () => {
+      const { insecureHosts: stored } = await browser.storage.local.get("insecureHosts");
+      return Array.isArray(stored) ? stored.filter((host): host is string => typeof host === "string") : [];
+    },
+    save: (hosts) => browser.storage.local.set({ insecureHosts: hosts }),
+    granted: (pattern) => browser.permissions.contains({ origins: [pattern] }).catch(() => false),
+    removePermission: async (pattern) => {
+      await browser.permissions.remove({ origins: [pattern] }).catch(() => {});
+    },
+    // a self-hosted Bitwarden server on the host was granted the same permission when signing in
+    neededElsewhere: async (host) => {
+      for (const account of accounts.all) {
+        if (!(account instanceof BitwardenAccount)) continue;
+        const server = await account.server().catch(() => undefined);
+        if (server && typeof server === "object" && hostnameOf(server.url) === host) return true;
+      }
+      return false;
+    },
+    register: (hosts) => registerContentScripts(hosts.map(hostPattern)),
+    inject: (host) => injectContentScripts([hostPattern(host)]),
+  });
+  browser.permissions.onAdded.addListener(() => void insecureHosts.permissionsAdded());
+  browser.permissions.onRemoved.addListener(() => void insecureHosts.permissionsRemoved());
 
   // For trying the update flow in a local build: WXT_SIMULATE_UPDATE=9.9.9 announces that version
   // on the first unlock, once per profile; "installing" it restarts the extension as it is.
   const simulated = import.meta.env.WXT_SIMULATE_UPDATE as string | undefined;
   if (simulated) {
-    session.onChange(async ({ state }) => {
+    accounts.onChange(async (_, { state }) => {
       if (state !== "unlocked" || updates.version) return;
       if ((await browser.storage.local.get("simulatedUpdate")).simulatedUpdate) return;
       await browser.storage.local.set({ simulatedUpdate: true });
@@ -285,38 +309,31 @@ export default defineBackground(() => {
     });
   }
 
-  const status = (): Status => ({
-    ...session.status,
-    ...((session.status.state === "locked" || session.status.state === "awaiting-code") && automaticPairingError
-      ? { error: automaticPairingError }
-      : {}),
-  });
+  const status = async (): Promise<Status> => ({ accounts: await accounts.views() });
 
-  /** Status plus whether the companion app can unlock with Touch ID. */
+  /** Status plus the companion app's, and what the popup should say about setup and updates. */
   async function fullStatus(): Promise<Status> {
-    const base = status();
-    if (base.state === "no-helper" || base.state === "blocked") return base;
+    const base = await status();
+    // before setup, the companion isn't asked
+    if (!base.accounts.some(unlockableView)) return base;
     const state = await companion.state();
     const update = await companion.update();
-    const connected = base.state === "locked" || base.state === "awaiting-code";
+    // the keys it keeps are for accounts unlocked with a password (Touch ID instead)
+    const passwords = base.accounts.some((a) => a.unlock.kind === "password" && unlockableView(a));
+    const unlockKeys = passwords ? await companion.unlockKeysState() : undefined;
+    const connected = base.accounts.some(
+      (a) => a.unlock.kind === "pairing-code" && (a.state === "locked" || a.state === "unlocking"),
+    );
     const justConnected = connected && (await browser.storage.local.get(SETUP_PENDING))[SETUP_PENDING];
     return {
       ...base,
       companion: state,
-      touchId: state === "ready" && (await getSettings()).touchId,
+      ...(unlockKeys ? { companionUnlockKeys: unlockKeys } : {}),
       ...(update ? { companionUpdate: update } : {}),
       ...(updates.version ? { extensionUpdate: updates.version } : {}),
       ...(justConnected === true ? { justConnected } : {}),
     };
   }
-
-  /**
-   * Who sent a request. Extension pages may ask anything; when they live inside a tab (the inline
-   * menu iframe), every tab-scoped request is bound to that tab, whatever `tabId` they pass.
-   */
-  type Caller =
-    | { kind: "page"; tabId?: number; url: string }
-    | { kind: "content-script"; tabId: number; frameId: number; url: string };
 
   function tabOf(caller: Caller, requested?: number): number {
     const tabId = caller.tabId ?? requested;
@@ -331,26 +348,49 @@ export default defineBackground(() => {
 
   function menuFrame(tabId: number, message: ContentMessage): number {
     const nonce = "nonce" in message ? message.nonce : undefined;
-    return menuNonces.get(tabId)?.find((menu) => menu.nonce === nonce)?.frameId ?? 0;
+    return nonces.fieldFrame(tabId, nonce);
   }
 
-  // Nonces of the menus each tab's content scripts may show, newest last, with the frame showing
-  // each. Only our content script learns them; menu.html must present one of its tab's (see the
-  // onMessage listener).
-  const menuNonces = new Map<number, { nonce: string; frameId: number }[]>();
-  const MENU_NONCES_PER_TAB = 8;
+  // The menus each tab's content scripts may show (see MenuNonces)
+  const nonces = new MenuNonces();
 
-  function issueMenuNonce(tabId: number, frameId: number): string {
-    const nonce = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join(
-      "",
-    );
-    const nonces = [...(menuNonces.get(tabId) ?? []), { nonce, frameId }].slice(-MENU_NONCES_PER_TAB);
-    menuNonces.set(tabId, nonces);
-    return nonce;
+  /**
+   * Tells every open menu, and the popup. Firefox runs the menu like a content script: it hears
+   * only what's sent to its own frame, never a runtime broadcast.
+   */
+  function tellMenus(message: MenuMessage) {
+    void browser.runtime.sendMessage(message).catch(() => {});
+    if (!import.meta.env.FIREFOX) return;
+    for (const [tabId, frameId] of nonces.menuFrames()) {
+      void browser.tabs.sendMessage(tabId, message, { frameId }).catch(() => {});
+    }
   }
 
-  function isMenuNonce(tabId: number, nonce: unknown): boolean {
-    return typeof nonce === "string" && (menuNonces.get(tabId)?.some((menu) => menu.nonce === nonce) ?? false);
+  /**
+   * A frame inside the page asks the page's content script to draw its menu (see HostedMenus): only
+   * for a menu issued to that frame. The page's answer comes back; none (no content script in the
+   * page yet) has the frame draw the menu itself.
+   */
+  async function hostMenu(
+    caller: Caller & { kind: "content-script" },
+    nonce: string,
+    op: MenuHostOp,
+  ): Promise<boolean | null> {
+    if (!nonces.host(caller.tabId, nonce, caller.frameId)) throw new Error("no such menu");
+    const message: ContentMessage = { type: "menu-host", nonce, op };
+    const reply = (await browser.tabs.sendMessage(caller.tabId, message, { frameId: 0 }).catch(() => null)) as
+      | boolean
+      | null
+      | undefined;
+    return reply ?? null;
+  }
+
+  /** The page's content script tells a frame what happened to the menu it draws for it. */
+  function hostedMenuEvent(caller: Caller & { kind: "content-script" }, nonce: string, event: MenuHostEvent) {
+    const frameId = nonces.hostedFor(caller.tabId, nonce, caller.frameId);
+    if (frameId === undefined) return;
+    const message: ContentMessage = { type: "menu-host-event", nonce, event };
+    void browser.tabs.sendMessage(caller.tabId, message, { frameId }).catch(() => {});
   }
 
   async function autofillStatus(
@@ -359,140 +399,51 @@ export default defineBackground(() => {
     unsure = false,
     signIn = false,
   ): Promise<AutofillStatus> {
-    const { show } = await menuToShow(caller, kind, signIn);
-    if (show === "none") return { show };
-    const orGenerate = kind === "login" && unsure && (await getSettings()).generatePasswords;
-    return { show, nonce: issueMenuNonce(caller.tabId, caller.frameId), ...(orGenerate ? { orGenerate } : {}) };
+    const status = await offers.forField(caller.tabId, caller.url, kind, unsure, signIn);
+    if (status.show === "none") return status;
+    return { ...status, nonce: nonces.issue(caller.tabId, caller.frameId) };
   }
 
-  async function menuToShow(
-    caller: Caller & { kind: "content-script" },
-    kind: FieldKind,
-    signIn: boolean,
-  ): Promise<AutofillStatus> {
-    const url = fillableUrl(caller.url);
-    const settings = await getSettings();
-    if (!url) return { show: "none" };
-    // "when signing in" covers login fields, "when signing up" new-password and email fields
-    // (an email field that may sign in lists the site's saved logins too, "when signing in")
-    const enabled =
-      kind === "login"
-        ? settings.inlineMenu
-        : kind === "one-time-code"
-          ? settings.oneTimeCodes
-          : kind === "email"
-            ? settings.generatePasswords || (signIn && settings.inlineMenu)
-            : settings.generatePasswords;
-    if (!enabled) return { show: "none" };
-    if (kind === "email") {
-      // Hide My Email works without Apple Passwords, so it's offered even while locked
-      const suggests =
-        settings.generatePasswords &&
-        (settings.hideMyEmail ||
-          settings.hideMyEmailHint ||
-          (settings.companionEmailsHint && (await companion.state()) !== "unavailable") ||
-          ["ready", "needs-setup"].includes(await companion.state()));
-      // a menu with nothing to offer closes itself
-      const fills = signIn && settings.inlineMenu && ((await connectedUnlocked()) || canUnlock());
-      return { show: suggests || fills ? "email" : "none" };
-    }
-    // "no-helper" too: the user may have just run the setup. Never "blocked": see HELPER_BLOCKED
-    if (["disconnected", "closed", "no-helper"].includes(session.status.state)) {
-      await connectForUse().catch(() => {});
-    }
-    if (!session.isUnlocked) {
-      // an unlock button that can't work helps nobody; the toolbar badge and popup explain it
-      if (session.status.state === "blocked") return { show: "none" };
-      if (session.status.state !== "no-helper") return { show: "locked" };
-      return { show: (await supported) ? "setup" : "none" };
-    }
-    // saving needs the session, so new passwords are offered only once unlocked
-    if (kind === "new-password") return { show: "generate" };
-    // many code fields want a code sent by SMS or email: offer only codes Apple Passwords has
-    if (kind === "one-time-code") {
-      const codes = await oneTimeCodesFor(caller.tabId).catch(() => undefined);
-      return { show: codes && codes.codes.length > 0 ? "codes" : "none" };
-    }
-    // shown even without saved logins: the menu then says so, every time, not only after unlocking
-    return { show: "logins" };
-  }
-
-  // Passwords generated for open menus (by tab and menu nonce), and the one filled per tab.
-  const generatedForMenu = new Map<string, GeneratedPasswords>();
-  const generatedByTab = new Map<number, GeneratedLogin>();
-  // Filled passwords Apple Passwords may not have (not saved yet, declined, or an update that
-  // can't be confirmed), kept in memory until the session ends for the popup to show.
-  const unconfirmed: { hostname: string; username: string; password: string }[] = [];
-  // Logins chosen on a username-only step, by hostname: a sign-in's next step (the password, same
-  // tab) lists it alone, and a password reset (any tab: the link opens a new one) saves for it.
-  // Only the username is kept, briefly, and forgotten once used: rather no guess than a stale one.
-  const chosenLogins = new Map<string, { username: string; tabId: number; at: number }>();
-  const CHOSEN_LOGIN_MS = 10 * 60_000;
-
-  /** The login just chosen on `hostname` (in `tabId`, if given), if any. */
-  function chosenLogin(hostname: string, tabId?: number): string | undefined {
-    const chosen = chosenLogins.get(hostname);
-    if (!chosen || Date.now() - chosen.at >= CHOSEN_LOGIN_MS) return undefined;
-    return tabId === undefined || chosen.tabId === tabId ? chosen.username : undefined;
-  }
-
-  /** Who a new password is for when the form doesn't say: the login just chosen, or the only one. */
-  async function accountFor(hostname: string): Promise<string | undefined> {
-    const chosen = chosenLogin(hostname);
-    if (chosen !== undefined) return chosen;
-    const usernames = await usernamesFor(hostname);
-    return usernames.length === 1 ? usernames[0] : undefined;
-  }
-
-  // The account just signed in with, by tab: a sign-in's verification step lists its code first.
-  // Only the username is kept, briefly, like a chosen login.
-  const signedIn = new Map<number, { hostname: string; username: string; at: number }>();
-
-  function signedInAs(tabId: number, hostname: string): string | undefined {
-    const entry = signedIn.get(tabId);
-    if (!entry || entry.hostname !== hostname || Date.now() - entry.at >= CHOSEN_LOGIN_MS) return undefined;
-    return entry.username;
-  }
-
-  // Logins sent with a form, by tab, until the page moves on (see saveSentLogin)
-  const sentLogins = new Map<number, SentLogin>();
-
-  // locking forgets every generated and sent password, like the session key
-  session.onChange(({ state }) => {
-    if (state === "unlocked") return;
-    sentLogins.clear();
-    chosenLogins.clear();
-    signedIn.clear();
-    unconfirmed.length = 0;
-    generatedByTab.clear();
-    generatedForMenu.clear();
+  // What each tab's pages sent, filled and chose, until the page moves on (see TabMemory)
+  const memory = new TabMemory({
+    saving,
+    usernames: (hostname) => accounts.usernames(siteUrl(hostname)),
+    cardsOn: async () => (await getSettings()).cards,
+    prompt: (tabId) => saveCards.prompt(tabId),
+    // the frame that sent it may have gone with its page: then the page that loaded answers
+    signInState: (tabId, frameId) => {
+      const ask = { type: "sign-in-state" } as const;
+      return relay(tabId, ask, frameId).catch(() => relay(tabId, ask, 0)) as Promise<SignInState | undefined>;
+    },
+    // a page without that password answers nothing, which may come as null
+    formUsername: async (tabId, frameId, password) => {
+      const answer = await relay(tabId, { type: "generated-username-now", password }, frameId);
+      return typeof answer === "string" ? answer : undefined;
+    },
+    tellSaved: (tabId, frameId, password) =>
+      void relay(tabId, { type: "generated-password-saved", password }, frameId).catch(() => {}),
   });
   browser.tabs.onRemoved.addListener((tabId) => {
-    sentLogins.delete(tabId);
-    signedIn.delete(tabId);
-    generatedByTab.delete(tabId);
-    menuNonces.delete(tabId);
-    appleSignIns.delete(tabId);
-    for (const key of generatedForMenu.keys()) if (key.startsWith(`${tabId}:`)) generatedForMenu.delete(key);
+    memory.tabClosed(tabId);
+    nonces.tabClosed(tabId);
+    signInFrames.delete(tabId);
+  });
+  browser.tabs.onUpdated.addListener((tabId, change) => {
+    void memory.tabUpdated(tabId, change);
+    if (change.url) signInFrames.delete(tabId);
   });
 
   async function newPasswordContext(tabId: number, nonce: string): Promise<NewPasswordContext> {
     const context = (await relay(tabId, { type: "menu-new-password-context", nonce })) as
       | NewPasswordContext
       | undefined;
-    if (!context) throw new Error("The password field is gone.");
+    if (!context) throw new Error(t("error_field_gone"));
     return context;
   }
 
-  /** The usernames saved for a site, looked up on a tab id of our own (see PROBE_TAB). */
-  async function usernamesFor(hostname: string): Promise<string[]> {
-    const client = await session.unlockedClient();
-    return (await client.getLogins(hostname, PROBE_TAB)).map((login) => login.username);
-  }
-
   /**
-   * Fills a generated password right away, like Safari. Apple Passwords is asked to save it when
-   * the form is submitted (see saveGenerated); until it has it, the popup keeps it.
+   * Fills a generated password right away, like Safari. The password manager is asked to save it
+   * when the form is submitted (see saveGenerated); until it has it, the popup keeps it.
    */
   async function fillGenerated(
     tabId: number,
@@ -508,273 +459,276 @@ export default defineBackground(() => {
     const reply = (await relay(tabId, fill).catch(() => undefined)) as { result: NewPasswordResult } | undefined;
     const result = reply?.result ?? "no-fields";
     if (result !== "filled") return result;
-    const previous = generatedByTab.get(tabId);
-    if (previous) forget(previous.password);
-    generatedByTab.set(tabId, {
+    memory.generatedFilled(tabId, {
       hostname: url.hostname,
       password,
-      ...(account ? { account } : {}),
-      state: "unsaved",
-      formUsername: context.username,
-      asked: false,
+      account,
+      username: context.username,
       frameId: menuFrame(tabId, fill),
     });
-    unconfirmed.push({ hostname: url.hostname, username: context.username || (account ?? ""), password });
     return result;
   }
 
-  function forget(password: string) {
-    const index = unconfirmed.findIndex((entry) => entry.password === password);
-    if (index >= 0) unconfirmed.splice(index, 1);
-  }
-
-  /** The username next to the generated password, as the user types it. */
-  function trackUsername(caller: Caller & { kind: "content-script" }, username: string) {
-    const generated = generatedByTab.get(caller.tabId);
-    if (generated && fillableUrl(caller.url)?.hostname === generated.hostname) generated.formUsername = username;
-  }
-
-  // The tab navigated or changed URL while holding a generated password: the page moved on.
-  // A sent login is saved once the next page has loaded, unless that page asks for it again.
-  browser.tabs.onUpdated.addListener((tabId, change) => {
-    const generated = generatedByTab.get(tabId);
-    if (generated && (change.url || change.status === "loading")) void saveGenerated(tabId, generated.formUsername);
-    if (change.status === "complete" && sentLogins.has(tabId)) void saveSentLogin(tabId);
-    if (change.url) appleSignIns.delete(tabId);
-  });
-
-  /**
-   * The page moved on with a generated password: ask Apple Passwords, once, to save it with the
-   * form's username. A new login confirms the save; an update can't be seen, so it's assumed and
-   * the password stays in the popup's list.
-   */
-  async function saveGenerated(tabId: number, username: string) {
-    const generated = generatedByTab.get(tabId);
-    if (!generated || generated.asked) return;
-    generated.asked = true;
-    generated.state = "saving";
-    // a form without a username (a reset): the account the menu said; the login chosen for it is used up
-    username ||= generated.account ?? "";
-    chosenLogins.delete(generated.hostname);
-    generated.username = username;
-    const before = await usernamesFor(generated.hostname);
-    const client = await session.unlockedClient();
-    const { hostname, password } = generated;
-    await client.savePassword({ hostname, username, password }, { tabId, frameId: 0 });
-    const tab = tabId;
-    if (username !== "" && before.includes(username)) return markSaved(tab, generated, username, false);
-    const saved = await waitForLogin(() => usernamesFor(hostname), username, before);
-    if (generated.username !== username) return; // a newer submit took over
-    if (saved === undefined) generated.state = "unsaved";
-    // without a username, it's the one the user typed into macOS's Save dialog
-    else markSaved(tab, generated, saved, true);
-  }
-
-  function markSaved(tabId: number, generated: GeneratedLogin, username: string, confirmed: boolean) {
-    generated.state = "saved";
-    generated.username = username;
-    if (confirmed) forget(generated.password);
-    const saved = { type: "generated-password-saved", password: generated.password } as const;
-    void relay(tabId, saved, generated.frameId).catch(() => {});
-  }
-
-  /**
-   * A form was sent with a password (typed, or filled). It's kept (in memory, until the page
-   * moves on) to be saved then, as a new account or a saved account's new password (macOS then
-   * offers to update it). Apple's helper doesn't ask about a password it has already, so it isn't
-   * compared here, which would take Touch ID. Unlike a generated password, it needn't be kept if
-   * the user doesn't save it: they know it.
-   */
-  function noteSentLogin(caller: Caller & { kind: "content-script" }, username: string, password: string) {
-    sentLogins.delete(caller.tabId);
-    const url = fillableUrl(caller.url);
-    // locked, nothing can be looked up or saved; asking to unlock for this would be a nuisance
-    if (!url || !password || !session.isUnlocked) return;
-    // a password we generated has its own save
-    if (generatedByTab.get(caller.tabId)?.password === password) return;
-    const login: SentLogin = {
-      hostname: url.hostname,
-      password,
-      saveAs: accountToSave(url.hostname, username, caller.tabId),
-      checking: false,
-      frameId: caller.frameId,
-    };
-    sentLogins.set(caller.tabId, login);
-    const drop = () => {
-      if (sentLogins.get(caller.tabId) === login) sentLogins.delete(caller.tabId);
-    };
-    // not worth it: forget the password right away; else once the page has had time to move on
-    void login.saveAs.then((account) => {
-      if (account) signedIn.set(caller.tabId, { hostname: login.hostname, username: account, at: Date.now() });
-      return account ?? drop();
-    });
-    setTimeout(drop, SENT_LOGIN_MS);
-  }
-
-  /**
-   * The account to save a sent login as: a new one, or a saved one (spelled as saved, so macOS
-   * offers an update). Undefined when it can't be told.
-   */
-  async function accountToSave(hostname: string, username: string, tabId: number): Promise<string | undefined> {
-    // a password-only step: the account chosen on the username step
-    username ||= chosenLogin(hostname, tabId) ?? "";
-    const saved = await usernamesFor(hostname).catch(() => undefined);
-    if (!saved) return undefined;
-    // no username: one of the site's saved accounts, unless it has none
-    if (!username) return saved.length === 0 ? "" : undefined;
-    const lower = username.toLowerCase();
-    return saved.find((name) => name.toLowerCase() === lower) ?? username;
-  }
-
-  /**
-   * Asks Apple Passwords to save the tab's sent login (macOS asks the user first) if the page it
-   * shows now went past the sign-in. The content script may not be listening yet right after a
-   * page loads, so it's asked a few times.
-   */
-  async function saveSentLogin(tabId: number) {
-    const login = sentLogins.get(tabId);
-    if (!login || login.checking) return;
-    login.checking = true;
-    try {
-      const username = await login.saveAs;
-      if (username === undefined) return;
-      for (let attempt = 0; attempt < 5 && sentLogins.get(tabId) === login; attempt++) {
-        const ask = { type: "sign-in-state" } as const;
-        // the frame that sent it may have gone with its page: then the page that loaded answers
-        const state = (await relay(tabId, ask, login.frameId)
-          .catch(() => relay(tabId, ask, 0))
-          .catch(() => undefined)) as SignInState | undefined;
-        if (state === "watching") return;
-        if (state) {
-          sentLogins.delete(tabId);
-          if (state === "failed") return;
-          const { hostname, password } = login;
-          const client = await session.unlockedClient();
-          await client.savePassword({ hostname, username, password }, { tabId, frameId: 0 });
-          return;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 400));
-      }
-    } finally {
-      login.checking = false;
-    }
-  }
-
-  // Hide My Email: the header rule exists only while the user has it turned on (session rules
-  // don't outlive the browser, so it's set again on every start)
-  const hideMyEmail = new HideMyEmail(async (input, init) => {
-    if (!(await getSettings()).hideMyEmail || !(await hasHideMyEmailConsent())) {
-      throw new Error("Turn on Hide My Email and allow its data permissions first.");
-    }
-    return fetch(input, init);
+  // Email aliases: iCloud's Hide My Email, set up only while the user has it turned on
+  const aliases = new ICloudAliases({
+    allowed: async () => (await getSettings()).hideMyEmail && (await hasHideMyEmailConsent()),
+    withoutICloudPlus,
   });
   async function syncHideMyEmail(on: boolean) {
-    on = on && (await hasHideMyEmailConsent());
-    await browser.declarativeNetRequest.updateSessionRules({
-      removeRuleIds: [HEADER_RULE_ID],
-      ...(on ? { addRules: [headerRule(new URL(browser.runtime.getURL("/")).host)] } : {}),
-    });
-    if (!on) {
-      hideMyEmail.reset();
-      addressCache.clear();
-    }
+    await aliases.setEnabled(on && (await hasHideMyEmailConsent()));
   }
   void getSettings().then((settings) => syncHideMyEmail(settings.hideMyEmail));
 
-  // each site's Hide My Email address, remembered for a minute so reopening the menu is instant
-  const addressCache = new Map<string, { address: string | undefined; at: number }>();
+  // What fields' menus offer (see MenuOffers)
+  const offers = new MenuOffers({
+    accounts,
+    memory,
+    settings: getSettings,
+    companion,
+    aliases,
+    hideMyEmailConsent: hasHideMyEmailConsent,
+    tabUrl,
+  });
+
+  // A bank's sign-in in a service's frame, such as Plaid's (docs/bank-connections.md)
+  const bankConnections = new BankConnections({
+    frames: async (tabId) =>
+      (await browser.scripting.executeScript({ target: { tabId, allFrames: true }, func: () => location.origin })).map(
+        (frame) => ({ frameId: frame.frameId, origin: String(frame.result) }),
+      ),
+    ask: (tabId, frameId) => browser.tabs.sendMessage(tabId, { type: BANK_CONNECTION_NOW }, { frameId }),
+    pageHostname: async (tabId) => hostnameOf((await browser.tabs.get(tabId)).url ?? ""),
+    logins: (site) => accounts.searchLogins(site),
+    credential: (ref, tabId) => accounts.foundCredential(ref, { tabId }),
+    fill: async (tabId, { frameId, origin }, { smallestField }, username, password) => {
+      const [injection] = await browser.scripting.executeScript({
+        target: { tabId, frameIds: [frameId] },
+        func: fillCredentials,
+        args: [origin, username, password, null, smallestField ?? 2],
+      });
+      return String(injection?.result ?? "no-fields");
+    },
+  });
+
   if (import.meta.env.FIREFOX) {
     browser.permissions.onRemoved.addListener(() => {
       void hasHideMyEmailConsent().then((allowed) => {
         if (!allowed) return saveSettings({ hideMyEmail: false });
       });
     });
-  }
-
-  /** What email fields offer: the site's saved logins first, then Hide My Email, the user's own emails below. */
-  async function emailSuggestions(tabId: number, withLogins = false): Promise<EmailSuggestions> {
-    const settings = await getSettings();
-    const off = { state: "off" } as const;
-    const [hme, contacts, logins] = await Promise.all([
-      settings.generatePasswords ? hideMyEmailState(tabId, settings) : off,
-      settings.generatePasswords ? contactEmailsState(settings) : off,
-      withLogins && settings.inlineMenu ? savedLogins(tabId) : undefined,
-    ]);
-    return { hideMyEmail: hme, contacts, ...(logins ? { logins } : {}) };
-  }
-
-  /** Whether Apple Passwords is unlocked, reconnecting first if the connection was lost. */
-  async function connectedUnlocked(): Promise<boolean> {
-    if (session.status.state !== "blocked" && session.status.state !== "no-helper") {
-      await connectForUse().catch(() => {});
-    }
-    return session.isUnlocked;
+    // These permissions are only for Hide My Email, so allowing them turns it on: from our popup
+    // (which Firefox may close as its prompt opens, before it hears the answer) or about:addons
+    browser.permissions.onAdded.addListener(() => {
+      void hasHideMyEmailConsent().then(async (allowed) => {
+        if (!allowed) return;
+        await saveSettings({ hideMyEmail: true });
+        if (consentAsk) tellConsentMenu(consentAsk);
+      });
+    });
+    browser.runtime.onConnect.addListener((port) => {
+      if (port.name !== HME_CONSENT_PORT || port.sender?.url !== browser.runtime.getURL("/popup.html")) return;
+      const ask = consentAsk;
+      // closed: allowed, declined or dismissed, the menu shows what it now can
+      port.onDisconnect.addListener(() => {
+        if (!ask) return;
+        if (consentAsk === ask) consentAsk = undefined;
+        tellConsentMenu(ask);
+      });
+    });
   }
 
   /**
-   * Whether unlocking can work: as for login fields, not when macOS blocks the helper, nor before
-   * this browser is set up (an email field doesn't ask for that: its other suggestions work without).
+   * Firefox: the inline menu that asked to turn Hide My Email on, while the popup asks for the
+   * permissions (a page's frame can't ask itself). Kept a minute for the popup to pick up.
    */
-  function canUnlock(): boolean {
-    return !["blocked", "no-helper"].includes(session.status.state);
+  let consentAsk: { tabId: number; frameId: number; at: number } | undefined;
+  const CONSENT_ASK_MS = 60_000;
+
+  function tellConsentMenu({ tabId, frameId }: { tabId: number; frameId: number }) {
+    const message: MenuMessage = { type: "hide-my-email-changed" };
+    // the menu runs like a content script in Firefox, so it hears only messages sent to its tab
+    void browser.tabs.sendMessage(tabId, message, { frameId }).catch(() => {});
   }
 
-  /** The usernames saved for the tab's site, or "locked" if they can't be listed until unlocked. */
-  async function savedLogins(tabId: number): Promise<EmailSuggestions["logins"]> {
-    if (!(await connectedUnlocked())) return canUnlock() ? { state: "locked" } : undefined;
-    const url = await tabUrl(tabId);
-    if (!url) return undefined;
+  // The save card on the page (see SaveCards); "Never for This Site" is kept for logins and cards
+  // apart: a shop the user never saves cards on may still have a login worth saving)
+  const NEVER_SAVE = { login: "neverSaveSites", card: "neverSaveCardSites", passkey: "neverSavePasskeySites" } as const;
+  const neverSites = async (kind: keyof typeof NEVER_SAVE) =>
+    ((await browser.storage.local.get(NEVER_SAVE[kind]))[NEVER_SAVE[kind]] as string[] | undefined) ?? [];
+  const saveCards = new SaveCards({
+    tell: (tabId, message) => relay(tabId, message, 0),
+    loaded: async (tabId) => (await browser.tabs.get(tabId)).status === "complete",
+    unlock: (account) => askToUnlock(account, false, false, true),
+    onAccountsChanged: (listener) => accounts.onChange(listener),
+    neverSites: {
+      get: neverSites,
+      add: async (kind, hostname) => {
+        const sites = [...new Set([...(await neverSites(kind)), hostname])];
+        await browser.storage.local.set({ [NEVER_SAVE[kind]]: sites });
+      },
+    },
+  });
+
+  // Passkeys (docs/passkeys.md): the card on the page, and the requests pages make
+  const passkeyCards = new PasskeyCards({
+    tell: (tabId, message) => relay(tabId, message, 0),
+    loaded: async (tabId) => (await browser.tabs.get(tabId)).status === "complete",
+    unlock: (account) => askToUnlock(account, false, false, true),
+    onAccountsChanged: (listener) => {
+      const stops = [accounts.onChange(listener), accounts.onPasskeysChanged(listener)];
+      return () => {
+        for (const stop of stops) stop();
+      };
+    },
+  });
+  const passkeys = new PasskeyRequests({
+    accounts,
+    saving,
+    savePrompt: (tabId, signal) => saveCards.prompt(tabId, signal),
+    cards: passkeyCards,
+    reply: (tabId, frameId, id, reply) =>
+      void browser.tabs
+        .sendMessage(tabId, { type: "passkey-reply", id, reply } satisfies ContentMessage, { frameId })
+        .catch(() => {}),
+    verifyUser,
+    neverSave: async (hostname) => (await neverSites("passkey")).includes(hostname),
+    unlockable,
+    name: (account) => saving.destination(account, "passkey").name,
+  });
+  browser.tabs.onRemoved.addListener((tabId) => passkeys.tabGone(tabId));
+  browser.tabs.onUpdated.addListener((tabId, change) => {
+    if (change.url) passkeys.tabGone(tabId);
+  });
+
+  // The page script is in pages only while an account's passkeys are used (see usePasskeyScripts)
+  async function syncPasskeyScripts() {
+    const used = (await accounts.passkeyAccounts()).some(({ status }) => !CANT_UNLOCK.includes(status.state));
+    await usePasskeyScripts(used);
+  }
+  void accounts.ready.then(syncPasskeyScripts).catch(() => {});
+  accounts.onChange(() => void syncPasskeyScripts().catch(() => {}));
+
+  /**
+   * Checks it's the user, for a site that wants a verified user before a passkey is used: Touch ID
+   * where it's on, else the master password, asked in the popup. False when they cancel.
+   */
+  async function verifyUser(account: Account): Promise<boolean> {
+    const { unlock } = account;
+    if (unlock.kind !== "password") return false;
+    if (unlock.touchId?.isOn() && (await unlock.touchId.ready().catch(() => false))) {
+      try {
+        await unlock.touchId.check();
+        return true;
+      } catch {
+        // dismissed, or the app couldn't: the master password instead
+      }
+    }
+    return confirmWithPassword(account.id);
+  }
+
+  /** The master password asked in the popup before a passkey is used (see verifyUser). */
+  let confirmAsk: { account: string; at: number; shown: boolean; done(ok: boolean): void } | undefined;
+
+  function confirmWithPassword(account: string): Promise<boolean> {
+    confirmAsk?.done(false);
+    return new Promise<boolean>((resolve) => {
+      const ask = {
+        account,
+        at: Date.now(),
+        shown: false,
+        done: (ok: boolean) => {
+          if (confirmAsk === ask) confirmAsk = undefined;
+          resolve(ok);
+        },
+      };
+      confirmAsk = ask;
+      void openPopupFor(`confirm=${encodeURIComponent(account)}`).catch(() => ask.done(false));
+    });
+  }
+
+  /** Opens the popup; where it can't open by itself (Firefox, no click), a small window with `query`. */
+  async function openPopupFor(query: string) {
     try {
-      const client = await session.unlockedClient();
-      const logins = await client.getLogins(url.hostname, { tabId });
-      if (logins.length === 0) return undefined;
-      return { state: "ready", hostname: url.hostname, usernames: logins.map(({ username }) => username) };
+      const action = toolbarAction() as { openPopup?: () => Promise<void> } | undefined;
+      if (!action?.openPopup) throw new Error("no openPopup");
+      await action.openPopup();
     } catch {
-      return undefined;
+      await browser.windows.create({
+        type: "popup",
+        url: browser.runtime.getURL(`/popup.html?${query}`),
+        width: 360,
+        height: 280,
+      });
     }
   }
 
-  async function hideMyEmailState(tabId: number, settings: Settings): Promise<HideMyEmailState> {
-    if (!settings.hideMyEmail || !(await hasHideMyEmailConsent())) {
-      return { state: settings.hideMyEmailHint ? "hint" : "off" };
-    }
-    const url = await tabUrl(tabId);
-    if (!url) return { state: "off" };
+  /** The account the inline menu asked to unlock, for the popup to open to (see popup-intent). */
+  let unlockAsk: { account: string; at: number; only: boolean; typeInstead: boolean; closeAfter: boolean } | undefined;
+
+  /**
+   * Opens the popup to unlock `account`; where it can't open (Firefox, no click), a small window.
+   * `only`: just the unlock, closing once done (asked by the setup page). `typeInstead`: Touch ID
+   * was just dismissed, so not again. `closeAfter`: just the unlock, closing once done, Touch ID
+   * included (asked by the save card, which the popup would cover: it says how the save went).
+   */
+  async function askToUnlock(account: string, only = false, typeInstead = false, closeAfter = false) {
+    unlockAsk = { account, at: Date.now(), only, typeInstead, closeAfter };
     try {
-      let cached = addressCache.get(url.hostname);
-      if (!cached || Date.now() - cached.at > 60_000) {
-        cached = { address: await hideMyEmail.addressFor(url.hostname), at: Date.now() };
-        addressCache.set(url.hostname, cached);
-      }
-      const { address } = cached;
-      return address ? { state: "ready", address } : { state: "ready" };
-    } catch (error) {
-      if (error instanceof ICloudError && error.code === "signed-out") return { state: "signed-out" };
-      if (error instanceof ICloudError && error.code === "no-icloud-plus") {
-        await withoutICloudPlus();
-        return { state: "needs-icloud-plus" };
-      }
-      return { state: "error", message: error instanceof Error ? error.message : String(error) };
+      const action = toolbarAction() as { openPopup?: () => Promise<void> } | undefined;
+      if (!action?.openPopup) throw new Error("no openPopup");
+      await action.openPopup();
+    } catch {
+      unlockAsk = undefined;
+      await browser.windows.create({
+        type: "popup",
+        url: browser.runtime.getURL(
+          `/popup.html?unlock=${encodeURIComponent(account)}${only ? "&only=1" : ""}${typeInstead ? "&type=1" : ""}`,
+        ),
+        width: 360,
+        height: 280,
+      });
     }
   }
 
-  async function contactEmailsState(settings: Settings): Promise<ContactEmailsState> {
-    const app = await companion.state();
-    if (app === "unavailable") return { state: "off" };
-    if (app === "not-installed") return { state: settings.companionEmailsHint ? "hint" : "off" };
-    if (!settings.suggestEmails) return { state: "off" };
-    // the app answers only a browser running Apple's helper (anything else could be a program
-    // reading Contacts through it), so make sure ours is: connecting starts it, without pairing
-    if (session.status.state === "disconnected" || session.status.state === "closed") {
-      await connectForUse().catch(() => {});
+  let openPopups = 0;
+  browser.runtime.onConnect.addListener((port) => {
+    if (port.name !== POPUP_PORT || port.sender?.id !== browser.runtime.id) return;
+    openPopups++;
+    port.onDisconnect.addListener(() => {
+      openPopups--;
+      // closed without the master password: the passkey isn't used
+      if (confirmAsk?.shown) confirmAsk.done(false);
+    });
+  });
+
+  /**
+   * The Touch ID dialog closes the popup that asked for it, so dismissing it ("Type the Code
+   * Instead", Esc) would leave a code on screen and nowhere to type it: the popup comes back.
+   */
+  async function reopenToType(account: Account, only: boolean) {
+    // the browser gets the keyboard back a moment after the dialog goes
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    if (openPopups > 0) return;
+    // a code on screen (Apple), or a master password to type (Bitwarden)
+    if (account.status.state === "unlocking") await askToUnlock(account.id, only);
+    else if (account.unlock.kind === "password" && account.status.state === "locked") {
+      await askToUnlock(account.id, only, true);
     }
+  }
+
+  async function askHideMyEmailConsent(tabId: number, frameId: number) {
+    consentAsk = { tabId, frameId, at: Date.now() };
     try {
-      return { state: "ready", emails: await companion.myEmails() };
-    } catch (error) {
-      const code = (error as { code?: string }).code;
-      if (code === "needs-contacts") return { state: "needs-contacts" };
-      // an older app, or the agent isn't running: offer nothing rather than an error
-      return { state: "off" };
+      // Firefox's browserAction has openPopup; WXT's (Chrome's) types don't list it
+      await (browser.browserAction as unknown as { openPopup(): Promise<void> }).openPopup();
+    } catch {
+      // another panel is open, or the window lost focus meanwhile
+      await browser.windows.create({
+        type: "popup",
+        url: browser.runtime.getURL("/popup.html"),
+        width: 360,
+        height: 260,
+      });
     }
   }
 
@@ -783,145 +737,317 @@ export default defineBackground(() => {
     await saveSettings({ hideMyEmail: false, hideMyEmailHint: false });
   }
 
-  /** Runs a Hide My Email call, turning the feature off if the account turns out to lack iCloud+. */
-  async function icloud<T>(call: () => Promise<T>): Promise<T> {
-    try {
-      return await call();
-    } catch (error) {
-      if (error instanceof ICloudError && error.code === "no-icloud-plus") await withoutICloudPlus();
-      throw error;
-    }
-  }
-
   async function saveSettings(changes: Partial<Settings>): Promise<Settings> {
     if (changes.hideMyEmail && !(await hasHideMyEmailConsent())) {
-      throw new Error("Allow Hide My Email's data permissions before turning it on.");
+      throw new Error(t("error_hme_permissions"));
     }
     const before = await getSettings();
     const settings = { ...before, ...changes };
-    await browser.storage.local.set({ settings });
+    // what older versions kept here stays, for the accounts to start from (see accountsStore)
+    const { settings: stored } = await browser.storage.local.get("settings");
+    await browser.storage.local.set({ settings: { ...(stored as object | undefined), ...settings } });
     if (settings.hideMyEmail !== before.hideMyEmail) await syncHideMyEmail(settings.hideMyEmail);
     return settings;
   }
 
-  async function handle(request: Request, caller: Caller): Promise<unknown> {
+  /**
+   * Where a form of ours asks for an account's password (see SignInFor and docs/sign-in-fill.md):
+   * the site the form names, else the account's own. Asked only by our own pages, never the inline
+   * menu, which sits on a website. Undefined: no site to look at (nothing is offered).
+   */
+  async function signInTarget(
+    caller: Caller,
+    target: SignInFor,
+  ): Promise<{ site: URL; except?: string; tab: Tab } | undefined> {
+    const except = target.account;
+    const site =
+      target.site !== undefined
+        ? fillableUrl(target.site)
+        : except !== undefined
+          ? await accounts.get(except).signInSite?.()
+          : undefined;
+    if (!site) return undefined;
+    const tab = caller.tabId === undefined ? NO_TAB : { tabId: caller.tabId };
+    return { site, ...(except !== undefined ? { except } : {}), tab };
+  }
+
+  /** The accounts items come from, for their badges. */
+  function sourcesOf(items: { account: string }[]) {
+    const ids = new Set(items.map((item) => item.account));
+    return accounts.all
+      .filter((account) => ids.has(account.id))
+      .map(({ id, provider, label }) => ({ id, provider, label }));
+  }
+
+  /**
+   * Signs in to Bitwarden, as a new account or `request.account` again. Each step is the same
+   * request plus a code; nothing is kept between steps, so an account is added only once signed in.
+   */
+  async function bitwardenSignIn(
+    request: Extract<Request, { type: "bitwarden-sign-in" }>,
+  ): Promise<BitwardenSignInStep> {
+    const { type: _, account: existing, ...signIn } = request;
+    const id = existing ?? `bitwarden-${crypto.randomUUID().slice(0, 8)}`;
+    const entry = existing ? undefined : accountEntry({ id, provider: BITWARDEN_PROVIDER });
+    const account = existing ? accounts.get(existing) : entry?.account;
+    if (!(account instanceof BitwardenAccount)) throw new Error(t("error_not_bitwarden"));
+    const step = await account.signIn(signIn);
+    if (step.status !== "signed-in") {
+      // a new account that didn't finish keeps nothing (signing in stored its record only at the end)
+      return step;
+    }
+    if (entry) await accounts.add(entry);
+    return { status: "signed-in", account: id };
+  }
+
+  async function handle(request: Request, caller: Caller, toolbarPopup: boolean): Promise<unknown> {
+    // who may ask what: see ACCESS
+    if (!mayAsk(caller, request.type)) throw new Error("not allowed");
     if (caller.kind === "content-script") {
       if (request.type === "autofill-status")
         return autofillStatus(caller, request.kind, request.unsure, request.signIn);
+      if (request.type === "menu-icons") return offers.icons(caller.tabId, caller.url, request.fields);
+      const { tabId } = caller;
+      const hostname = fillableUrl(caller.url)?.hostname;
       if (request.type === "generated-username") {
-        trackUsername(caller, request.username);
+        memory.generatedUsername(tabId, hostname, request.username);
         return null;
       }
       if (request.type === "generated-form-gone") {
-        trackUsername(caller, request.username);
-        void saveGenerated(caller.tabId, request.username);
+        void memory.generatedFormGone(tabId, hostname, request.username);
         return null;
       }
       if (request.type === "login-sent") {
-        noteSentLogin(caller, request.username, request.password);
+        memory.loginSent(tabId, caller.frameId, hostname, request.username, request.password);
         return null;
       }
       if (request.type === "login-edited") {
-        sentLogins.delete(caller.tabId);
+        memory.loginEdited(tabId);
         return null;
       }
       if (request.type === "login-form-gone") {
-        void saveSentLogin(caller.tabId);
+        void memory.loginFormGone(tabId);
+        return null;
+      }
+      if (request.type === "card-sent") {
+        // a card never goes over plain http (docs/local-http.md)
+        const url = fillableUrl(caller.url);
+        if (url && !isInsecure(url)) memory.cardSent(tabId, hostname, request.card);
+        return null;
+      }
+      if (request.type === "card-form-gone") {
+        void memory.cardFormGone(tabId);
+        return null;
+      }
+      if (request.type === "passkey-request") {
+        const { type: _, ...message } = request;
+        return passkeys.request(caller, message);
+      }
+      if (request.type === "passkey-done") {
+        passkeys.done(caller, request.id);
+        return null;
+      }
+      if (request.type === "menu-host") return hostMenu(caller, request.nonce, request.op);
+      if (request.type === "menu-host-event") {
+        hostedMenuEvent(caller, request.nonce, request.event);
         return null;
       }
       throw new Error("not allowed");
     }
     switch (request.type) {
       case "get-status":
-        if (caller.url === browser.runtime.getURL("/popup.html") && (await autoPairOnWindows)) {
-          await restoreManualLock;
-          if (manuallyLocked) {
-            manuallyLocked = false;
-            await browser.storage.session.remove(manualLockKey);
-            session.lock();
-          }
+        if (toolbarPopup && request.popupOpened && (await automaticPairing.resume())) {
+          accounts.all.find((account) => account.provider === APPLE_PROVIDER)?.lock();
         }
-        // retrying "no-helper" is how the popup and setup page notice that setup just finished;
-        // "blocked" waits for the user to ask (retry-connection)
-        if (
-          session.status.state === "disconnected" ||
-          session.status.state === "no-helper" ||
-          (await autoPairOnWindows)
-        ) {
-          await connectForUse().catch(() => {});
-        }
+        await connectApple();
+        // retrying "needs-setup" is how the popup and setup page notice that setup just finished;
+        // "unavailable" waits for the user to ask (retry-connection)
+        await accounts.connect(["offline", "needs-setup"]);
         return fullStatus();
       case "unlock-with-touch-id": {
-        if (session.isUnlocked) return status();
-        // fresh, like typing the code: one asked for earlier may be valid still, but its window closed
-        await session.requestNewCode();
-        const code = await companion.readCode();
+        const account = request.account ? accounts.get(request.account) : accounts.pairingCode();
+        const { unlock } = account;
+        const unlockWithTouchId =
+          unlock.kind === "password"
+            ? unlock.touchId?.unlock
+            : unlock.kind === "pairing-code"
+              ? unlock.unlockWithTouchId
+              : undefined;
+        if (!unlockWithTouchId) throw new Error(t("error_no_touch_id_unlock"));
         try {
-          await session.verifyCode(code);
+          await unlockWithTouchId();
         } catch (error) {
-          // a wrong code burns the challenge; put a fresh one on screen for typing instead
-          await session.requestNewCode().catch(() => {});
+          // asked from the popup (or its small window), or the setup page (in a tab: there, just the
+          // code box); the inline menu shows its own code box
+          if (caller.kind === "page" && !caller.menu) void reopenToType(account, caller.tabId !== undefined);
           throw error;
         }
         return status();
       }
       case "request-code":
-        await (request.fresh ? session.requestNewCode() : session.requestCode());
+        await accounts.pairingCode(request.account).unlock.requestCode(request.fresh ?? false);
         return status();
       case "verify-code":
-        await session.verifyCode(request.code);
+        await accounts.pairingCode(request.account).unlock.verifyCode(request.code);
         return status();
+      case "link-strongbox": {
+        const state = await companion.linkStrongbox();
+        if (state !== "linked") return { state };
+        await strongbox.setLinked(true);
+        await syncStrongbox();
+        return { state, setup: await strongbox.setup() };
+      }
+      case "strongbox-setup": {
+        const setup = await strongbox.setup();
+        await syncStrongbox();
+        return setup;
+      }
+      case "open-strongbox": {
+        const setup = await strongbox.open();
+        await syncStrongbox();
+        return setup;
+      }
+      case "unlock-in-app": {
+        const { unlock } = accounts.get(request.account);
+        if (unlock.kind !== "in-app") throw new Error(t("error_no_app_unlock"));
+        await unlock.unlock();
+        return status();
+      }
       case "lock":
-        if (await autoPairOnWindows) {
-          await restoreManualLock;
-          manuallyLocked = true;
-          session.lock();
-          await browser.storage.session.set({ [manualLockKey]: true });
-          return status();
+        if (request.account === undefined || accounts.get(request.account).provider === APPLE_PROVIDER) {
+          await automaticPairing.pause();
         }
-        session.lock();
+        // the user's Lock (All): every account, Strongbox's databases too (which locking by
+        // itself, on screen lock say, leaves to Strongbox)
+        if (request.account !== undefined) accounts.lock(request.account);
+        else for (const account of accounts.all) accounts.lock(account.id);
+        return status();
+      case "unlock-with-password": {
+        const account = accounts.get(request.account);
+        if (account.unlock.kind !== "password") throw new Error(t("error_no_password_unlock"));
+        await account.unlock.unlock(request.password);
+        // unlocked either way: Touch ID dismissed, the switch stays off and says so
+        if (request.turnOnTouchId) await account.unlock.touchId?.turnOn().catch(() => {});
+        return status();
+      }
+      case "bitwarden-sign-in":
+        return bitwardenSignIn(request);
+      case "bitwarden-server": {
+        const account = accounts.get(request.account);
+        if (!(account instanceof BitwardenAccount)) throw new Error(t("error_not_bitwarden"));
+        return (await account.server()) ?? null;
+      }
+      case "bitwarden-send-email-code": {
+        const account = createBitwardenAccount("sign-in", async () => 0);
+        await account.sendEmailCode(request);
+        return null;
+      }
+      case "sign-in-logins": {
+        const target = await signInTarget(caller, request.for);
+        if (!target) return { logins: [], sources: [] };
+        const logins = await accounts.signInLogins(target.site, target.except);
+        return { hostname: target.site.hostname, logins, sources: sourcesOf(logins) };
+      }
+      case "sign-in-credential": {
+        const target = await signInTarget(caller, request.for);
+        if (!target) throw new Error("that login is no longer saved");
+        return accounts.signInCredential(target.site, request.ref, target.tab, target.except);
+      }
+      case "sign-in-codes": {
+        const target = await signInTarget(caller, request.for);
+        return { codes: target ? await accounts.signInCodes(target.site, target.except) : [] };
+      }
+      case "sign-in-code": {
+        const target = await signInTarget(caller, request.for);
+        const code = target && (await accounts.signInCode(target.site, request.ref, target.tab, target.except));
+        if (!code) throw new Error("that verification code is no longer saved");
+        return { code };
+      }
+      case "remove-account":
+        await accounts.remove(request.account);
+        {
+          // its kinds go back to the first account in order, which the save card names
+          const settings = await getSettings();
+          const picked = SAVE_KINDS.map((kind) => SAVE_TO_SETTING[kind]).filter(
+            (key) => settings[key] === request.account,
+          );
+          if (picked.length > 0) await saveSettings(Object.fromEntries(picked.map((key) => [key, ""])));
+        }
+        return status();
+      case "order-accounts":
+        await accounts.order(request.accounts);
         return status();
       case "install-update":
-        // restarting ends the session with Apple's helper anyway
+        // restarting locks every account anyway
         updates.apply();
         return status();
       case "list-logins": {
         const tabId = tabOf(caller, request.tabId);
-        const url = await tabUrl(tabId);
-        if (!url) return { logins: [] };
-        const client = await session.unlockedClient();
-        const logins = (await client.getLogins(url.hostname, { tabId })).map(({ username }) => ({ username }));
-        // the login chosen on this sign-in's previous step comes first
-        const current = chosenLogin(url.hostname, tabId);
-        const first = logins.filter(({ username }) => username === current);
-        return {
-          hostname: url.hostname,
-          logins: [...first, ...logins.filter((login) => !first.includes(login))],
-          ...(first.length > 0 ? { chosen: current } : {}),
-        };
+        const result = await offers.logins(tabId);
+        // the inline menu on the page's own username field, while the page asks for a passkey there
+        const { menuNonce } = request as { menuNonce?: unknown };
+        if (!caller.menu || typeof menuNonce !== "string" || nonces.fieldFrame(tabId, menuNonce) !== 0) return result;
+        const offered = await passkeys.menuPasskeys(tabId).catch(() => []);
+        if (offered.length === 0) return result;
+        // an item with only a passkey is listed once, as its passkey (as a login it fills just a username)
+        const only = new Set(offered.filter((p) => p.passwordless).map((p) => p.ref));
+        return { ...result, logins: result.logins.filter((login) => !only.has(login.ref)), passkeys: offered };
+      }
+      case "insecure-page": {
+        const tab = await browser.tabs.get(request.tabId);
+        const host = allowableHost(tab.url);
+        return host ? { host, allowed: insecureHosts.has(host) } : null;
+      }
+      case "allow-insecure-host": {
+        const host = allowableHost((await browser.tabs.get(request.tabId)).url);
+        if (!host) throw new Error("this page can't be filled");
+        return insecureHosts.allow(host);
+      }
+      case "stop-insecure-host": {
+        const tabId = tabOf(caller, request.tabId);
+        const host = allowableHost((await browser.tabs.get(tabId)).url);
+        if (host && insecureHosts.has(host)) await insecureHosts.stop(host);
+        return null;
       }
       case "fill": {
         const tabId = tabOf(caller, request.tabId);
-        const frames = await pageFrames(tabId);
-        const result = await fillLogin(tabId, request.username, async (origin, password) => {
-          for (const frameId of frames) {
-            const [injection] = await browser.scripting.executeScript({
-              target: { tabId, frameIds: [frameId] },
-              func: fillCredentials,
-              args: [origin, request.username, password],
-            });
-            const filled = String(injection?.result ?? "no-fields");
-            if (filled !== "no-fields") return filled;
-          }
-          return "no-fields";
+        return { result: await fillFromPopup(tabId, request.ref) };
+      }
+      case "search-logins": {
+        const url = request.tabId === undefined ? undefined : await tabUrl(request.tabId).catch(() => undefined);
+        const logins = await accounts.searchLogins(request.query, url);
+        return { ...(url ? { hostname: url.hostname } : {}), logins };
+      }
+      case "fill-found": {
+        const { tabId, login } = request;
+        const url = await tabUrl(tabId);
+        // the question named this page: nothing goes anywhere else
+        if (!url || url.hostname !== request.hostname) return { result: "origin-mismatch" };
+        if (login.thisSite) return { result: await fillFromPopup(tabId, login.ref) };
+        const unlink = memory.link(tabId, url.hostname, login);
+        const result = await fillFromPopup(tabId, login.ref).catch((error: unknown) => {
+          unlink();
+          throw error;
         });
+        if (result !== "filled") unlink();
         return { result };
       }
+      case "bank-connections":
+        return bankConnections.views(request.tabId);
+      case "fill-bank-connection":
+        return { result: await bankConnections.fill(request.tabId, request.frameId, request.ref) };
+      case "found-password": {
+        const tab = request.tabId === undefined ? NO_TAB : { tabId: request.tabId };
+        return { password: (await accounts.foundCredential(request.ref, tab)).password };
+      }
+      case "copied":
+        clearClipboardLater();
+        return null;
       case "list-one-time-codes":
-        return oneTimeCodesFor(tabOf(caller, request.tabId));
+        return offers.oneTimeCodes(tabOf(caller, request.tabId));
       case "fill-one-time-code": {
         const tabId = tabOf(caller, request.tabId);
-        const { origin, code } = await oneTimeCodeDigits(tabId, request.id);
+        const { origin, code } = await offers.oneTimeCodeDigits(tabId, request.id);
         for (const frameId of await pageFrames(tabId)) {
           const reply = (await relay(tabId, { type: "fill-one-time-code", origin, code }, frameId).catch(
             () => undefined,
@@ -931,9 +1057,7 @@ export default defineBackground(() => {
         return { result: "no-fields" };
       }
       case "copy-one-time-code": {
-        // the popup only: the inline menu lives inside the page, which needn't see the code
-        if (caller.tabId !== undefined) throw new Error("not allowed");
-        return { code: (await oneTimeCodeDigits(request.tabId, request.id)).code };
+        return { code: (await offers.oneTimeCodeDigits(request.tabId, request.id)).code };
       }
       case "fill-one-time-code-from-menu": {
         const tabId = tabOf(caller);
@@ -942,7 +1066,7 @@ export default defineBackground(() => {
           () => false,
         )) as boolean;
         if (!visible) return { result: "menu-hidden" };
-        const { origin, code } = await oneTimeCodeDigits(tabId, request.id);
+        const { origin, code } = await offers.oneTimeCodeDigits(tabId, request.id);
         const reply = (await relay(tabId, {
           type: "menu-fill-one-time-code",
           nonce: request.nonce,
@@ -951,63 +1075,58 @@ export default defineBackground(() => {
         })) as { result: string } | undefined;
         return { result: reply?.result ?? "menu-hidden" };
       }
+      case "list-cards":
+        tabOf(caller);
+        return accounts.cards();
+      case "fill-card-from-menu": {
+        const tabId = tabOf(caller);
+        // a hidden or covered menu was never really chosen from: nothing is read for it
+        const visible = (await relay(tabId, { type: "menu-visible", nonce: request.nonce }).catch(
+          () => false,
+        )) as boolean;
+        if (!visible) return { result: "menu-hidden" };
+        const url = await tabUrl(tabId);
+        if (!url || isInsecure(url)) throw new Error("this page can't be filled");
+        const card = await accounts.card(request.ref, { tabId });
+        memory.cardFilled(tabId, parseRef(request.ref).account);
+        const reply = (await relay(tabId, {
+          type: "menu-fill-card",
+          nonce: request.nonce,
+          origin: url.origin,
+          card,
+        })) as { result: string } | undefined;
+        return { result: reply?.result ?? "menu-hidden" };
+      }
       case "generate-passwords": {
         const tabId = tabOf(caller);
         const context = await newPasswordContext(tabId, request.nonce);
-        const url = await tabUrl(tabId);
-        // only a form that asks for no username at all (a reset, a change of password) gets a guess;
-        // a sign-up's empty email field is the user's to fill
-        const guess = !context.username && !context.asksForUsername && url;
-        const account = guess ? await accountFor(url.hostname).catch(() => undefined) : undefined;
-        // sites that don't state their rules in HTML: Apple's list of known ones
-        const rules = url ? withSiteRules(context.rules, url.hostname) : context.rules;
-        let strong: Suggestion;
-        try {
-          strong = generatePassword("strong", rules);
-        } catch (error) {
-          if (error instanceof PasswordRulesError) return { unavailable: error.message };
-          throw error;
-        }
-        const passwords: GeneratedPasswords = { strong, ...(account ? { account } : {}) };
-        // an alternative only when it can differ: a site's digits-only PIN is offered once
-        if (allowsSpecialCharacters(rules)) {
-          try {
-            passwords.alphanumeric = generatePassword("alphanumeric", rules);
-          } catch (error) {
-            // the site needs a special character: an alternative without would be turned down
-            if (!(error instanceof PasswordRulesError)) throw error;
-          }
-        }
-        generatedForMenu.set(`${tabId}:${request.nonce}`, passwords);
+        const passwords = await offers.passwords(context, await tabUrl(tabId));
+        if (!("unavailable" in passwords)) memory.generatedForMenu(tabId, request.nonce, passwords);
         return passwords;
       }
       case "use-generated-password": {
         const tabId = tabOf(caller);
-        const passwords = generatedForMenu.get(`${tabId}:${request.nonce}`);
+        const passwords = memory.menuPasswords(tabId, request.nonce);
         const chosen = passwords?.[request.style];
-        if (!passwords || !chosen) throw new Error("That password expired. Try again.");
+        if (!passwords || !chosen) throw new Error(t("error_password_expired"));
         return { result: await fillGenerated(tabId, request.nonce, chosen, passwords.account) };
       }
       case "unconfirmed-passwords": {
-        const url = await tabUrl(tabOf(caller, request.tabId));
-        return unconfirmed
-          .filter((entry) => entry.hostname === url?.hostname)
-          .map(({ username, password }) => ({ username, password }));
+        const url = await tabUrl(request.tabId);
+        return memory.unconfirmed(url?.hostname);
       }
-      case "generated-username":
-      case "generated-form-gone":
-      case "login-sent":
-      case "login-edited":
-      case "login-form-gone":
-        throw new Error("content scripts only");
+      case "save-unconfirmed-password": {
+        const url = await tabUrl(request.tabId);
+        return memory.saveUnconfirmed(request.tabId, request.id, url?.hostname);
+      }
       case "fill-from-menu": {
         const tabId = tabOf(caller);
-        const result = await fillLogin(tabId, request.username, async (origin, password) => {
+        const result = await fillLogin(tabId, request.ref, async (origin, username, password) => {
           const reply = (await relay(tabId, {
             type: "menu-fill",
             nonce: request.nonce,
             origin,
-            username: request.username,
+            username,
             password,
           })) as { result: string } | undefined;
           return reply?.result ?? "menu-hidden";
@@ -1016,39 +1135,127 @@ export default defineBackground(() => {
       }
       case "open-passwords-app": {
         const tabId = caller.tabId ?? request.tabId;
-        const url = tabId === undefined ? undefined : await tabUrl(tabId).catch(() => undefined);
-        const client = await session.connect();
-        client.openPasswordsApp(url?.origin);
+        const url = tabId === undefined || request.plain ? undefined : await tabUrl(tabId).catch(() => undefined);
+        const account = request.account === undefined ? accounts.appAccount() : accounts.get(request.account);
+        if (!account?.openApp) throw new Error(t("error_no_app"));
+        await account.openApp(url?.origin);
         return null;
       }
       case "menu-resize":
       case "menu-close":
       case "menu-focus-field":
+      case "menu-show-passkeys":
         await relay(tabOf(caller), request).catch(() => {});
         return null;
       case "get-settings":
         return getSettings();
       case "set-settings":
         return saveSettings(request.settings);
+      case "set-account-settings": {
+        // Bitwarden's Touch ID is more than a setting: the companion app keeps a key for it
+        const { unlock } = accounts.get(request.account);
+        const on = request.settings.touchId;
+        if (on !== undefined && unlock.kind === "password") {
+          if (!unlock.touchId) throw new Error(t("error_touch_id_needs_app"));
+          await (on ? unlock.touchId.turnOn() : unlock.touchId.turnOff());
+        }
+        const settings = await accounts.setSettings(request.account, request.settings);
+        // its passkeys turned on or off: pages get the passkey script, or stop getting it
+        if (request.settings.passkeys !== undefined) await syncPasskeyScripts().catch(() => {});
+        return settings;
+      }
       case "email-suggestions":
-        return emailSuggestions(tabOf(caller), request.logins);
-      case "enable-hide-my-email":
+        return offers.emailSuggestions(tabOf(caller), request.logins);
+      case "enable-hide-my-email": {
+        const tabId = tabOf(caller);
+        if (!(await hasHideMyEmailConsent())) {
+          if (caller.kind !== "page" || caller.frameId === undefined) throw new Error("no menu to answer");
+          await askHideMyEmailConsent(tabId, caller.frameId);
+          return { asking: true };
+        }
         await saveSettings({ hideMyEmail: true });
-        return emailSuggestions(tabOf(caller));
+        return offers.emailSuggestions(tabId);
+      }
+      case "popup-intent": {
+        const ask = consentAsk;
+        const hideMyEmailConsent = ask !== undefined && Date.now() - ask.at < CONSENT_ASK_MS;
+        // asked once: opened again later, the popup is its usual self
+        if (ask) ask.at = 0;
+        const asked = unlockAsk && Date.now() - unlockAsk.at < CONSENT_ASK_MS ? unlockAsk : undefined;
+        unlockAsk = undefined;
+        const confirm = confirmAsk && !confirmAsk.shown ? confirmAsk : undefined;
+        if (confirm) confirm.shown = true;
+        return {
+          hideMyEmailConsent,
+          ...(confirm ? { confirm: confirm.account } : {}),
+          ...(asked
+            ? {
+                unlock: asked.account,
+                ...(asked.only ? { only: true } : {}),
+                ...(asked.typeInstead ? { typeInstead: true } : {}),
+                ...(asked.closeAfter ? { closeAfter: true } : {}),
+              }
+            : {}),
+        };
+      }
+      // the card's page, framed in its tab (content scripts never get here)
+      case "save-card":
+        return saveCards.details(caller.tabId, request.nonce);
+      case "save-card-resize":
+        await saveCards.resize(caller.tabId, request.nonce, request.height);
+        return null;
+      case "save-card-answer":
+        return saveCards.answer(caller.tabId, request.nonce, request.answer);
+      case "passkey-card":
+        return passkeyCards.details(caller.tabId, request.nonce);
+      case "passkey-card-resize":
+        await passkeyCards.resize(caller.tabId, request.nonce, request.height);
+        return null;
+      case "passkey-card-answer":
+        return passkeyCards.answer(caller.tabId, request.nonce, request.answer);
+      case "use-passkey-from-menu": {
+        const tabId = tabOf(caller);
+        if (nonces.fieldFrame(tabId, request.nonce) !== 0) throw new Error(t("error_passkey_gone"));
+        await passkeys.useFromMenu(tabId, request.ref);
+        return null;
+      }
+      case "confirm-user": {
+        const ask = confirmAsk;
+        if (!ask || ask.account !== request.account) throw new Error(t("error_passkey_not_verified"));
+        const { unlock } = accounts.get(request.account);
+        if (unlock.kind !== "password") throw new Error(t("error_passkey_not_verified"));
+        await unlock.check(request.password);
+        ask.done(true);
+        return null;
+      }
+      case "confirm-user-cancel":
+        if (confirmAsk?.account === request.account) confirmAsk.done(false);
+        return null;
+      case "open-unlock":
+        await askToUnlock(accounts.get(request.account).id, request.only === true, request.typeInstead === true);
+        return null;
+      case "list-accounts":
+        return accounts.views();
+      case "add-account": {
+        if (request.provider !== APPLE_PROVIDER) throw new Error(t("error_added_by_signing_in"));
+        const entry = accountEntry({ id: APPLE_ACCOUNT, provider: APPLE_PROVIDER });
+        if (entry && !accounts.all.some((a) => a.id === APPLE_ACCOUNT)) await accounts.add(entry);
+        await accounts.connect(["offline", "needs-setup"]);
+        return fullStatus();
+      }
       case "dismiss-hide-my-email-hint":
         await saveSettings({ hideMyEmailHint: false });
         return null;
       case "generate-hide-my-email":
         tabOf(caller);
-        return { address: await icloud(() => hideMyEmail.generate()) };
+        return { address: await aliases.generate() };
       case "use-hide-my-email": {
         const tabId = tabOf(caller);
         const url = await tabUrl(tabId);
         if (!url) throw new Error("this page can't be filled");
-        const email = request.reserve
-          ? await icloud(() => hideMyEmail.reserve(request.address, url.hostname))
-          : request.address;
-        addressCache.set(url.hostname, { address: email, at: Date.now() });
+        let email = request.address;
+        if (request.reserve) email = await aliases.reserve(request.address, url.hostname);
+        else aliases.used(email, url.hostname);
         const reply = (await relay(tabId, {
           type: "menu-fill-email",
           nonce: request.nonce,
@@ -1076,9 +1283,13 @@ export default defineBackground(() => {
       case "open-companion-app":
         await companion.openApp();
         return null;
-      case "retry-connection":
-        await connectForUse({ retry: true }).catch(() => {});
+      case "check-unlock-keys":
+        return companion.unlockKeysState(true);
+      case "retry-connection": {
+        const retrying = request.account === undefined ? accounts.all : [accounts.get(request.account)];
+        await Promise.all(retrying.map((account) => account.connect({ retry: true }).catch(() => {})));
         return fullStatus();
+      }
       case "open-companion-page":
         // our own page about the app, which links to its download
         await browser.tabs.create({ url: browser.runtime.getURL("/companion.html") });
@@ -1095,9 +1306,24 @@ export default defineBackground(() => {
       case "open-icloud":
         await browser.tabs.create({ url: "https://www.icloud.com/" });
         return null;
-      case "autofill-status":
-        throw new Error("content scripts only");
     }
+  }
+
+  /** Fills a login into the tab's page and its own-origin frames, from the popup. */
+  async function fillFromPopup(tabId: number, ref: string): Promise<string> {
+    const frames = await pageFrames(tabId);
+    return fillLogin(tabId, ref, async (origin, username, password) => {
+      for (const frameId of frames) {
+        const [injection] = await browser.scripting.executeScript({
+          target: { tabId, frameIds: [frameId] },
+          func: fillCredentials,
+          args: [origin, username, password],
+        });
+        const filled = String(injection?.result ?? "no-fields");
+        if (filled !== "no-fields") return filled;
+      }
+      return "no-fields";
+    });
   }
 
   /** The frames that may be filled for the tab, the page's own first. */
@@ -1114,142 +1340,131 @@ export default defineBackground(() => {
   }
 
   /**
-   * Fills `username`'s login with `fill`. A username-only step (a multi-step sign-in) gets just the
-   * username, and the choice is remembered for the next step; the password is read (macOS may ask
-   * for Touch ID) only for a form with a password field.
+   * Fills the login `ref` names with `fill`. A username-only step (a multi-step sign-in) gets just
+   * the username, and the choice is remembered for the next step; the password is read (macOS may
+   * ask for Touch ID) only for a form with a password field.
    */
   async function fillLogin(
     tabId: number,
-    username: string,
-    fill: (origin: string, password: string | null) => Promise<string>,
+    ref: string,
+    fill: (origin: string, username: string, password: string | null) => Promise<string>,
   ): Promise<string> {
     const url = await tabUrl(tabId);
     if (!url) throw new Error("this page can't be filled");
-    const result = await fill(url.origin, null);
-    if (result === "filled") chosenLogins.set(url.hostname, { username, tabId, at: Date.now() });
+    const linked = memory.linkedLogin(tabId, url.hostname);
+    const { username } = linked?.ref === ref ? linked : await accounts.login(url, ref);
+    const result = await fill(url.origin, username, null);
+    if (result === "filled") memory.loginChosen(tabId, url.hostname, username, ref);
     if (result !== "needs-password") return result;
     // the tab may have moved on meanwhile: the password is for the site it's on now, and only fills there
-    const { url: now, credential } = await credentialFor(tabId, username);
-    const filled = await fill(now.origin, credential.password);
+    const { url: now, credential } = await credentialFor(tabId, ref);
+    const filled = await fill(now.origin, username, credential.password);
     // signed in: no reset to save for, but maybe a verification code to fill next
-    if (filled === "filled") {
-      chosenLogins.delete(now.hostname);
-      signedIn.set(tabId, { hostname: now.hostname, username, at: Date.now() });
-    }
+    if (filled === "filled") memory.signedInWith(tabId, now.hostname, username);
     return filled;
   }
 
-  /** Finds codes for the tab. The Windows helper may require an explicit search for each account. */
-  async function lookupOneTimeCodes(url: URL, tabId: number, client: ApplePasswordsClient): Promise<OneTimeCode[]> {
-    const frameURLs = [url.href];
-    // Use a stand-in tab so an unsolicited update for the real tab cannot match the request.
-    const { codes } = await client.getOneTimeCodes(frameURLs, PROBE_TAB);
-    if (codes.length > 0 || !client.capabilities.canFillOneTimeCodes || (await platform()) !== "windows") return codes;
-
-    const tab = { tabId, frameId: 0 };
-    const logins = await client.getLogins(url.hostname, tab);
-    const usernames = new Set(logins.map(({ username }) => username).filter(Boolean));
-    const matches: OneTimeCode[] = [];
-    for (const username of usernames) {
-      const result = await client.searchOneTimeCodes(frameURLs, tab, username);
-      matches.push(...result.codes.filter((code) => code.username === username));
-    }
-    return matches;
-  }
-
-  /** The tab's verification codes, without digits. */
-  async function oneTimeCodesFor(tabId: number): Promise<OneTimeCodesResult> {
-    const url = await tabUrl(tabId);
-    if (!url) return { codes: [] };
-    const client = await session.unlockedClient();
-    const codes = await lookupOneTimeCodes(url, tabId, client);
-    const current = signedInAs(tabId, url.hostname);
-    return {
-      hostname: url.hostname,
-      codes: oneTimeCodeViews(codes, current),
-      ...(current ? { signedInAs: current } : {}),
-    };
-  }
-
-  /**
-   * The digits of the tab's code `id`, current now: macOS asks for Touch ID first, so there's no
-   * timeout. Returned with the origin they're for, which a fill must still be on.
-   */
-  async function oneTimeCodeDigits(tabId: number, id: string): Promise<{ origin: string; code: string }> {
+  /** The login's password, for the site the tab is on now: its own login, or the one linked to the tab. */
+  async function credentialFor(tabId: number, ref: string) {
     const url = await tabUrl(tabId);
     if (!url) throw new Error("this page can't be filled");
-    const client = await session.unlockedClient();
-    const codes = await lookupOneTimeCodes(url, tabId, client);
-    const chosen = codes.find((code) => oneTimeCodeId(code) === id);
-    if (!chosen) throw new Error("that verification code is no longer saved");
-    const code = await client.currentOneTimeCode(chosen, [url.href], { tabId });
-    if (!code) throw new Error("Apple Passwords didn't give the code");
-    return { origin: url.origin, code };
-  }
-
-  async function credentialFor(tabId: number, username: string) {
-    const url = await tabUrl(tabId);
-    if (!url) throw new Error("this page can't be filled");
-    const client = await session.unlockedClient();
-    const credential = await client.getPassword(url.hostname, username, { tabId });
-    if (!credential) throw new Error("that login is no longer saved");
+    const credential =
+      memory.linkedLogin(tabId, url.hostname)?.ref === ref
+        ? await accounts.foundCredential(ref, { tabId })
+        : await accounts.credential(url, ref, { tabId });
     return { url, credential };
   }
 
   browser.runtime.onMessage.addListener((request: Request & { menuNonce?: unknown }, sender, sendResponse) => {
     if (sender.id !== browser.runtime.id) return false;
-    let caller: Caller;
-    if (sender.url?.startsWith(browser.runtime.getURL("/"))) {
-      // menu.html is web-accessible, so a page can frame a copy of its own: only a menu our
-      // content script opened, with a nonce we issued to that tab, may ask anything
-      const isMenu = new URL(sender.url).pathname === "/menu.html";
-      if (isMenu && (sender.tab?.id === undefined || !isMenuNonce(sender.tab.id, request.menuNonce))) {
-        sendResponse({
-          ok: false,
-          error: "This menu wasn't opened by Better Passwords.",
-        } satisfies Envelope<never>);
-        return false;
-      }
-      caller =
-        sender.tab?.id === undefined
-          ? { kind: "page", url: sender.url }
-          : { kind: "page", tabId: sender.tab.id, url: sender.url };
-    } else if (
-      sender.tab?.id !== undefined &&
-      sender.frameId !== undefined &&
-      sender.url &&
-      // the page, one of its own iframes (which also checks every frame around it), or Apple's sign-in
-      (sender.frameId === 0 ||
-        sameFillableOrigin(sender.url, sender.tab.url) ||
-        isAppleSignInFrame(sender.url, sender.tab.url)) &&
-      CONTENT_SCRIPT_REQUESTS.has(request.type)
-    ) {
-      if (sender.frameId !== 0 && isAppleSignInFrame(sender.url, sender.tab.url)) {
-        appleSignIns.set(sender.tab.id, new URL(sender.url));
-      }
-      caller = { kind: "content-script", tabId: sender.tab.id, frameId: sender.frameId, url: sender.url };
-    } else {
+    const tabId = sender.tab?.id;
+    const ours = sender.url?.startsWith(browser.runtime.getURL("/"));
+    if (import.meta.env.FIREFOX && !ours && CONTENT_TO_MENU.has(request.type) && tabId !== undefined) {
+      // Firefox: what our content script tells its menu (see tellMenu) comes here instead, and
+      // goes on to the menu whose nonce that same frame was issued
+      const { nonce } = request as unknown as MenuMessage & { nonce: string };
+      const frameId = nonces.menuFrameFor(tabId, nonce, sender.frameId ?? -1);
+      if (frameId !== undefined) void browser.tabs.sendMessage(tabId, request, { frameId }).catch(() => {});
       return false;
     }
-    handle(request, caller).then(
-      (value) => sendResponse({ ok: true, value } satisfies Envelope<unknown>),
-      (error: unknown) =>
-        sendResponse({
-          ok: false,
-          error: error instanceof Error ? error.message : String(error),
-          code: (error as { code?: string })?.code,
-        } as Envelope<unknown>),
-    );
+    const found = callerOf(sender, request, {
+      id: browser.runtime.id,
+      base: browser.runtime.getURL("/"),
+      isMenuNonce: (tab, nonce) => nonces.isMenu(tab, nonce),
+    });
+    if (!found) return false;
+    if ("refused" in found) {
+      sendResponse({ ok: false, error: t("error_menu_not_ours") } satisfies Envelope<never>);
+      return false;
+    }
+    const { caller } = found;
+    if (caller.kind === "page" && caller.menu && caller.tabId !== undefined && caller.frameId !== undefined) {
+      nonces.menuAsked(caller.tabId, request.menuNonce, caller.frameId);
+    }
+    if (caller.kind === "content-script") {
+      // (icons on a page's fields say nothing about which frame the user fills: the menu they open does)
+      if (request.type !== "menu-icons" && caller.frameId !== 0 && isSameSiteFrame(caller.url, sender.tab?.url)) {
+        signInFrames.set(caller.tabId, new URL(caller.url));
+      } else if (request.type === "autofill-status") {
+        // a field of the page's own origin has focus now
+        signInFrames.delete(caller.tabId);
+      }
+    }
+    // the stored accounts are made first (a worker that just started is reading them)
+    Promise.all([accounts.ready, insecureHosts.ready])
+      .then(() => handle(request, caller, sender.url === browser.runtime.getURL("/popup.html")))
+      .then(
+        (value) => sendResponse({ ok: true, value } satisfies Envelope<unknown>),
+        (error: unknown) =>
+          sendResponse({
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+            code: (error as { code?: string })?.code,
+          } as Envelope<unknown>),
+      );
     return true;
   });
 });
 
+/** What the content script sends its menu straight (see MenuMessage); Firefox relays it (see tellMenus). */
+const CONTENT_TO_MENU: ReadonlySet<string> = new Set(["menu-filter", "menu-typing", "menu-placement"]);
+
+function hostnameOf(url: string): string | undefined {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return undefined;
+  }
+}
+
 async function tabUrl(tabId: number): Promise<URL | undefined> {
   const tab = await browser.tabs.get(tabId);
-  return appleSignIns.get(tabId) ?? fillableUrl(tab.url);
+  return signInFrames.get(tabId) ?? fillableUrl(tab.url);
 }
+
+const unlockableView = ({ state }: { state: AccountState }) => !CANT_UNLOCK.includes(state);
 
 async function getSettings(): Promise<Settings> {
   const { settings } = await browser.storage.local.get("settings");
-  return { ...defaultSettings(await platform()), ...(settings as Partial<Settings> | undefined) };
+  const merged: Record<string, unknown> = { ...DEFAULT_SETTINGS, ...(settings as Partial<Settings> | undefined) };
+  // kept per account now (see accountsStore)
+  for (const key of LEGACY_ACCOUNT_SETTINGS) delete merged[key];
+  return merged as unknown as Settings;
+}
+
+/** Accounts are kept in local storage; their settings start from what older versions kept in Settings. */
+function accountsStore(): AccountsStore {
+  return {
+    load: async () => (await browser.storage.local.get("accounts")).accounts as StoredAccount[] | undefined,
+    save: (list) => browser.storage.local.set({ accounts: list }),
+    legacy: async () => {
+      const { settings } = await browser.storage.local.get("settings");
+      const legacy: Partial<AccountSettings> = {};
+      for (const key of LEGACY_ACCOUNT_SETTINGS) {
+        const value = (settings as Record<string, unknown> | undefined)?.[key];
+        if (typeof value === "boolean") legacy[key] = value;
+      }
+      return legacy;
+    },
+  };
 }

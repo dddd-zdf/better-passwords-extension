@@ -1,13 +1,13 @@
 # Releasing
 
-Releases are automatic. [semantic-release](https://semantic-release.gitbook.io) runs on every push to `main` (`.github/workflows/release.yml`) and reads the [Conventional Commits](https://www.conventionalcommits.org) since the last release of each component:
+Releases are automatic. On every push to `main`, once every CI check has passed, [semantic-release](https://semantic-release.gitbook.io) runs as the last stage of `.github/workflows/ci.yml` and reads the [Conventional Commits](https://www.conventionalcommits.org) since the last release of each component:
 
 | Component | Commits | Tags |
 |---|---|---|
 | Extension (with the shared packages) | everything not scoped `(companion)` | `extension-v*` |
 | Companion app | `feat(companion): …`, `fix(companion): …` | `companion-v*` |
 
-`scripts/release/component-commits.js` does the split, for both the version bump and the release notes.
+`scripts/release/component-commits.js` does the split for the version bump and the release notes. `scripts/release/component-github.js` does the same for the GitHub plugin, so the "included in version X" comments and labels only land on that component's PRs and issues.
 
 | Commit | Release |
 |---|---|
@@ -16,12 +16,34 @@ Releases are automatic. [semantic-release](https://semantic-release.gitbook.io) 
 | `feat!: …` or a `BREAKING CHANGE:` footer | major |
 | `docs:`, `chore:`, `ci:`, `test:`, `refactor:` … | no release |
 
+A `Plan releases` job asks `scripts/release/pending.js` whether each component has a release due, reading the commits the way semantic-release will. A release job only starts when it does, so the companion's macOS runner stays idle for extension-only pushes. If `main` moved on while a run waited, semantic-release skips the release and the newer run makes it.
+
 When an extension release is due, CI:
 1. sets the version in the checkout,
 2. builds and zips the Chromium and Firefox packages, plus reviewer source,
 3. creates the `extension-vX.Y.Z` tag and a GitHub release with notes and the zips,
 4. attests build provenance for the zips (`gh attestation verify <zip> -R fanckush/better-passwords-extension`),
-5. submits to the Chrome Web Store (API v2, service account) and Firefox Add-ons, only once the repository variable `STORE_SUBMIT` is `true` and these secrets exist: `CHROME_PUBLISHER_ID`, `CHROME_SERVICE_ACCOUNT_CLIENT_EMAIL`, `CHROME_SERVICE_ACCOUNT_PRIVATE_KEY`, `FIREFOX_JWT_ISSUER`, `FIREFOX_JWT_SECRET`. `bunx wxt submit init` (in `apps/extension`) writes them to the git-ignored `.env.submit`; the non-secret submit settings live in `release.yml`. To upload the secrets from that file:
+5. hands over to the [store workflow](#the-stores), which sends that release to the Chrome Web Store and Firefox Add-ons.
+
+The notes end with a **Thank you** section (`scripts/release/thanks.js`): the authors and co-authors of the release's commits and PRs, and the people who reported the issues those PRs close or the commits mention. The maintainer and bots are left out. It's one GitHub GraphQL query; if that fails, the notes go out without the section.
+
+## The stores
+
+`.github/workflows/stores.yml` brings each store up to the newest stable GitHub release. It runs after every release, every hour, and by hand (Actions → Stores → Run workflow). Each run first asks the store where it stands (`scripts/stores`), then:
+
+| The store has | It does |
+|---|---|
+| the newest release, live or in review | nothing |
+| nothing newer than what's live | downloads the release's ZIPs, checks their build provenance, and submits them |
+| an older version in review (Chrome) | waits for that review to finish, since a new upload would restart it. **Run workflow** with *replace pending* sends the newest anyway |
+| an older version in review (Firefox) | submits the newest; AMO reviews versions one by one |
+| the newest release rejected | nothing: fix it in a new release |
+
+A submission that fails is retried by the next release or a manual run, not every hour, so a problem only a person can fix (an agreement to accept, a dashboard warning) fails one run instead of 24 a day. The job summary names the fix for the known ones. Stores get exactly the attested GitHub ZIPs, never a fresh build; the Chrome one loses only its manifest `key`. The status check uses Node built-ins alone, so no dependency runs next to the store credentials until the upload itself.
+
+Each run also writes the README badges, as shields.io endpoints on the `badges` branch: the live version, then what's on its way (`v2.3.0 · v2.4.1 in review`, `… rejected`, `… failed to submit`), next to the GitHub release badge.
+
+Submitting needs the repository variable `STORE_SUBMIT` set to `true` and these secrets: `CHROME_PUBLISHER_ID`, `CHROME_SERVICE_ACCOUNT_CLIENT_EMAIL`, `CHROME_SERVICE_ACCOUNT_PRIVATE_KEY`, `FIREFOX_JWT_ISSUER`, `FIREFOX_JWT_SECRET`. Without them the badges still update. `bunx wxt submit init` (in `apps/extension`) writes them to the git-ignored `.env.submit`; the non-secret submit settings live in `stores.yml`. To check the stores from your machine (read-only): `set -a; . apps/extension/.env.submit; set +a; bun scripts/stores/main.ts check chrome`. To upload the secrets from that file:
 
    ```sh
    for n in CHROME_PUBLISHER_ID CHROME_SERVICE_ACCOUNT_CLIENT_EMAIL CHROME_SERVICE_ACCOUNT_PRIVATE_KEY FIREFOX_JWT_ISSUER FIREFOX_JWT_SECRET; do
@@ -30,6 +52,17 @@ When an extension release is due, CI:
    ```
 
 The Chrome Web Store extension ID is `ocongmkplhijgajnipnhhggfcjfdilgj`. Its public key is in `apps/extension/src/config.ts`; the setup script and companion allow this same ID. The Chrome ZIP attached to GitHub releases keeps the manifest `key` field, so unpacked installs get this ID too; Chrome rejects that field on upload, so the store gets a copy without it from `.output/store/`. If the store identity ever changes, update the extension config, setup script, companion identity and tests, README and website links together.
+
+## Betas (v2)
+
+The `v2` branch is a beta channel for the next major version. Its pushes go through the same pipeline, but:
+- the versions are pre-releases (`2.0.0-beta.N`), published only as GitHub pre-releases, which never count as the latest release;
+- nothing is sent to the stores, and the companion app isn't released from it;
+- linked issues and PRs get no "released" comment (the stable release posts it).
+
+The first beta needs a breaking commit (`feat!: …`) so the channel starts at 2.0.0. Testers download the Chromium ZIP from the pre-release and load it unpacked (Developer mode → Load unpacked). It keeps the store's extension ID, so it uses the same native host registration as the store version. Use it in a separate browser profile from the store version. Firefox needs a signed build, so Firefox testers wait for an unlisted AMO upload, or load it temporarily from `about:debugging`.
+
+When v2 is ready, merge it into `main` to release `2.0.0` the usual way.
 
 ## Companion app
 

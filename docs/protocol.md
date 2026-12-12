@@ -62,6 +62,8 @@ The AES-128-GCM key is the first 16 bytes of `K`, with a 16-byte IV and a 128-bi
 
 The query body goes in `payload.SMSG = JSON.stringify({ TID: username, SDATA: encode(encrypted) })`. The decrypted reply is `{ STATUS, Entries: [{ USR, PWD?, sites }] }`, where `STATUS` 0 means success and 3 means no results.
 
+**What a listing matches (cmd 4).** Checked against the live helper on macOS 27 (December 2026). `URL` must be a bare hostname of a site with saved logins: `github.com` and `www.github.com` list them, but `github`, `git`, `com`, `*` and `https://github.com` get `STATUS: 3` (no results). Search (`ACT: 2`) and ghost search (`ACT: 5`) match the same way. **An empty `URL`, or none, makes the helper quit**, which ends the session, so the client refuses to send one (`invalid-request`). So the helper can't list every login, or find one by part of a name; the popup's search asks it only for sites typed in full ([view-all.md](view-all.md)). Each listed entry has a `PWD` of 12 characters, the same for every entry. It's the placeholder `"Not Included"`, which is in the helper's binary, not the password. Opening the Passwords app (cmd 13) searches for `searchQueryURL` only when it's a full site: `https://github.com` fills the app's search box, `https://github` leaves it empty.
+
 ## Verification codes
 
 Checked against the live helper on macOS 27.0.1, with a GitHub verification code saved in Apple Passwords. The helper reported `canFillOneTimeCodes: true` to an extension with its own ID.
@@ -87,7 +89,8 @@ iCloud for Windows' `iCloudPasswordsExtensionHelper.exe` (version 15.10.39.0) ha
 - Its PAKE replies send `MSG` as a string (`"1"`, `"3"`) where macOS sends a number. The client reads `MSG`, `PROTO` and `ErrCode` either way (`pakeNumber` in `client.ts`), and the fake helper's `windows` option answers like this.
 - It doesn't advertise `canSaveAccountWithEmptyUserName`.
 - It never asks for Windows Hello or a password before giving out a password or a code, so the extension locks when the PC locks by default there (`defaultSettings` in `src/messages.ts`).
+- It lists verification codes only for one account at a time. A listing (cmd 16) finds a code only with `ACT: 2` (search) and that account's `username`. The site-wide listing (`ACT: 5`) returns `STATUS: 3` (no results), with or without a username, and so does `ACT: 2` without one. Apple's own extension only sends the site-wide listing, so it shows no codes on Windows. When that listing comes back empty on Windows, we list the site's logins and search for each account's codes (`findOneTimeCodes` in `src/passwords/one-time-codes.ts`). Filling (cmd 17, `ACT: 2` with the username) works as on macOS. Checked against the live helper with a GitHub code. The fake helper's `windows` option answers the same way.
 
-Saving logins and verification codes haven't been checked on Windows yet.
+Saving logins hasn't been checked on Windows yet.
 
 The helper shows the pairing code in its own window. No check of the calling extension's ID was found: like on macOS, only the host manifest's allowed IDs decide which extension may start it.

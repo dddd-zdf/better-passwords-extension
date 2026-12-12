@@ -2,7 +2,8 @@ import Foundation
 
 /// The small JSON files that let a browser start a native program for an extension. The companion
 /// writes two per browser: one for Apple's helper (our bridge, the same file
-/// scripts/setup-mac.sh writes) and one for its own native host.
+/// scripts/setup-mac.sh writes) and one for its own native host; a third for Strongbox's host where
+/// the user added Strongbox (StrongboxLink).
 public struct HostManifest: Codable, Equatable, Sendable {
     public var name: String
     public var description: String
@@ -26,20 +27,26 @@ public struct Browser: Equatable, Sendable {
     public let kind: Kind
     /// Directory under ~/Library/Application Support whose NativeMessagingHosts the browser reads:
     /// its own for most Chromium browsers, Mozilla's shared one for Firefox and its forks, another
-    /// browser's for one without its own (Search).
+    /// browser's for one without its own (Search, Orion).
     public let manifestDirectory: String
+    /// Whether the browser reads its own folder instead when `manifestDirectory`'s
+    /// NativeMessagingHosts can't be created. Brave does: it creates Chrome's at startup and, if
+    /// that fails (the Google folder is locked, say, to keep Google's updater out), keeps its own.
+    public let fallsBackToOwnFolder: Bool
     /// The app's bundle identifier: for its icon, and to tell which browser is asking. nil while
     /// unknown; the browser is then recognised by its name.
     public let bundleID: String?
 
     public init(
-        name: String, dataDirectory: String, kind: Kind, bundleID: String? = nil, manifestDirectory: String? = nil
+        name: String, dataDirectory: String, kind: Kind, bundleID: String? = nil, manifestDirectory: String? = nil,
+        fallsBackToOwnFolder: Bool = false
     ) {
         self.name = name
         self.dataDirectory = dataDirectory
         self.kind = kind
         self.bundleID = bundleID
         self.manifestDirectory = manifestDirectory ?? (kind == .firefox ? "Mozilla" : dataDirectory)
+        self.fallsBackToOwnFolder = fallsBackToOwnFolder
     }
 }
 
@@ -57,11 +64,18 @@ public enum HostManifests {
             name: "Google Chrome Canary", dataDirectory: "Google/Chrome Canary", kind: .chromium,
             bundleID: "com.google.Chrome.canary"),
         Browser(name: "Chromium", dataDirectory: "Chromium", kind: .chromium, bundleID: "org.chromium.Chromium"),
+        // Brave reads native messaging hosts from Chrome's folder, not its own (brave-core's
+        // BraveMainDelegate::PreSandboxStartup overrides DIR_USER_NATIVE_MESSAGING on Mac), unless
+        // it can't create Chrome's: then the override fails and it reads its own.
         Browser(
-            name: "Brave", dataDirectory: "BraveSoftware/Brave-Browser", kind: .chromium, bundleID: "com.brave.Browser"),
+            name: "Brave", dataDirectory: "BraveSoftware/Brave-Browser", kind: .chromium, bundleID: "com.brave.Browser",
+            manifestDirectory: "Google/Chrome", fallsBackToOwnFolder: true),
         Browser(
             name: "Brave Beta", dataDirectory: "BraveSoftware/Brave-Browser-Beta", kind: .chromium,
-            bundleID: "com.brave.Browser.beta"),
+            bundleID: "com.brave.Browser.beta", manifestDirectory: "Google/Chrome", fallsBackToOwnFolder: true),
+        Browser(
+            name: "Brave Origin", dataDirectory: "BraveSoftware/Brave-Origin", kind: .chromium,
+            bundleID: "com.brave.Browser.origin", manifestDirectory: "Google/Chrome", fallsBackToOwnFolder: true),
         Browser(
             name: "Microsoft Edge", dataDirectory: "Microsoft Edge", kind: .chromium, bundleID: "com.microsoft.edgemac"),
         Browser(name: "Vivaldi", dataDirectory: "Vivaldi", kind: .chromium, bundleID: "com.vivaldi.Vivaldi"),
@@ -72,12 +86,43 @@ public enum HostManifests {
         Browser(
             name: "Ardia", dataDirectory: "com.ardia.browser/Chromium", kind: .chromium, bundleID: "com.ardia.browser"),
         Browser(name: "Yab", dataDirectory: "Yab/Chromium", kind: .chromium, bundleID: "dev.serafim.fast"),
+        Browser(name: "Stedding", dataDirectory: "Stedding", kind: .chromium, bundleID: "dev.stedding.Stedding"),
+        // Cra reads its own Chromium folder and rebuilds only the symbolic links in it at launch, so
+        // our plain files stay.
+        Browser(name: "Cra", dataDirectory: "Cra/Chromium", kind: .chromium, bundleID: "dk.kildahl.cra"),
+        // Like Brave, ego lite overrides DIR_USER_NATIVE_MESSAGING with Chrome's folder at startup.
+        Browser(
+            name: "ego lite", dataDirectory: "Citro Labs/ego lite", kind: .chromium,
+            bundleID: "com.citrolabs.ego.lite", manifestDirectory: "Google/Chrome", fallsBackToOwnFolder: true),
+        // Phi names its data folder after its bundle identifier. At launch it rewrites only its own
+        // manifests (Apple's and 1Password's) in that folder's NativeMessagingHosts, so ours stay.
+        Browser(name: "Phi", dataDirectory: "com.phibrowser.Mac", kind: .chromium, bundleID: "com.phibrowser.Mac"),
+        Browser(
+            name: "Phi Canary", dataDirectory: "com.phibrowser.canary.Mac", kind: .chromium,
+            bundleID: "com.phibrowser.canary.Mac"),
+        // Perplexity's browser keeps its data in Comet but reads only Chrome's NativeMessagingHosts,
+        // even when that can't be created: unlike Brave, it never falls back to its own.
+        Browser(
+            name: "Comet", dataDirectory: "Comet", kind: .chromium, bundleID: "ai.perplexity.comet",
+            manifestDirectory: "Google/Chrome"),
+        Browser(name: "Aside", dataDirectory: "Aside", kind: .chromium, bundleID: "at.studio.AsideBrowser"),
+        // The ChatGPT app's built-in browser. Its profile is in Codex, but it reads native messaging
+        // hosts from OpenAI/Codex, its default data folder, which holds nothing else.
+        Browser(
+            name: "ChatGPT", dataDirectory: "Codex", kind: .chromium, bundleID: "com.openai.codex",
+            manifestDirectory: "OpenAI/Codex"),
         // A WebKit browser that runs Chrome extensions. It has no NativeMessagingHosts folder of its
         // own and reads Chrome's, Chromium's, Edge's, Brave's, Arc's and Vivaldi's. Chromium's is the
         // least likely to be a browser the user has.
         Browser(
             name: "Search", dataDirectory: "Search", kind: .chromium, bundleID: "com.officecommun.search",
             manifestDirectory: "Chromium"),
+        // Kagi's WebKit browser, which runs Chrome and Firefox extensions. It has no
+        // NativeMessagingHosts folder of its own and reads Chrome's, Brave's, Edge's, Opera's and
+        // Mozilla's. It doesn't check allowed_origins, so Chrome's manifests serve it as they are.
+        Browser(
+            name: "Orion", dataDirectory: "Orion", kind: .chromium, bundleID: "com.kagi.kagimacOS",
+            manifestDirectory: "Google/Chrome"),
         Browser(name: "Firefox", dataDirectory: "Firefox", kind: .firefox, bundleID: "org.mozilla.firefox"),
         Browser(name: "Zen", dataDirectory: "zen", kind: .firefox, bundleID: "app.zen-browser.zen"),
     ]
@@ -88,8 +133,8 @@ public enum HostManifests {
     }
 
     /// Whether `browser`'s data directory exists. One holding only a NativeMessagingHosts folder
-    /// doesn't count: that was made for manifests (ours for Search, or another app's), not by the
-    /// browser.
+    /// doesn't count: that was made for manifests (ours for Search or Orion, or another app's), not
+    /// by the browser.
     static func isInstalled(_ browser: Browser, in support: URL) -> Bool {
         var isDirectory: ObjCBool = false
         let path = support.appendingPathComponent(browser.dataDirectory).path
@@ -100,8 +145,30 @@ public enum HostManifests {
         return contents.subtracting([".DS_Store"]) != ["NativeMessagingHosts"]
     }
 
+    /// The NativeMessagingHosts folder the browser reads. For one that falls back to its own
+    /// folder, that's its own while the shared one doesn't exist (see `install`).
     public static func directory(for browser: Browser, in support: URL) -> URL {
+        let shared = sharedDirectory(for: browser, in: support)
+        guard browser.fallsBackToOwnFolder else { return shared }
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: shared.path, isDirectory: &isDirectory), isDirectory.boolValue {
+            return shared
+        }
+        return ownDirectory(for: browser, in: support)
+    }
+
+    private static func sharedDirectory(for browser: Browser, in support: URL) -> URL {
         support.appendingPathComponent(browser.manifestDirectory).appendingPathComponent("NativeMessagingHosts")
+    }
+
+    private static func ownDirectory(for browser: Browser, in support: URL) -> URL {
+        support.appendingPathComponent(browser.dataDirectory).appendingPathComponent("NativeMessagingHosts")
+    }
+
+    /// Every folder the browser may read, for removing our manifests from all of them.
+    static func directories(for browser: Browser, in support: URL) -> [URL] {
+        let shared = sharedDirectory(for: browser, in: support)
+        return browser.fallsBackToOwnFolder ? [shared, ownDirectory(for: browser, in: support)] : [shared]
     }
 
     /// The two manifests for one browser.
@@ -153,9 +220,16 @@ public enum HostManifests {
     }
 
     /// Writes both manifests for one browser (and so for the browsers `sharing` its folder).
+    /// A browser that falls back to its own folder gets the manifests where it will look: the
+    /// shared folder if it exists or can be created (the browser creates it too), its own if not.
     public static func install(_ browser: Browser, hostPath: String, support: URL) throws {
-        let directory = directory(for: browser, in: support)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var directory = sharedDirectory(for: browser, in: support)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        } catch  where browser.fallsBackToOwnFolder {
+            directory = ownDirectory(for: browser, in: support)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
         for manifest in manifests(for: browser, hostPath: hostPath) {
             try encode(manifest).write(to: directory.appendingPathComponent("\(manifest.name).json"), options: .atomic)
         }
@@ -168,16 +242,18 @@ public enum HostManifests {
 
     /// Removes our manifests from one browser (and so from the browsers `sharing` its folder).
     public static func uninstall(_ browser: Browser, support: URL) {
-        let directory = directory(for: browser, in: support)
-        for name in [Identity.bridgeHost, Identity.companionHost] {
-            try? FileManager.default.removeItem(at: directory.appendingPathComponent("\(name).json"))
+        for directory in directories(for: browser, in: support) {
+            for name in [Identity.bridgeHost, Identity.companionHost, Identity.strongboxHost] {
+                try? FileManager.default.removeItem(at: directory.appendingPathComponent("\(name).json"))
+            }
         }
     }
 
     /// The installed browsers that read their manifests from `browser`'s folder, `browser` included:
     /// Firefox and its forks all read Mozilla's, so they connect and disconnect together.
     public static func sharing(_ browser: Browser, in support: URL) -> [Browser] {
-        installed(in: support).filter { $0.manifestDirectory == browser.manifestDirectory }
+        let directory = directory(for: browser, in: support)
+        return installed(in: support).filter { self.directory(for: $0, in: support) == directory }
     }
 
     /// The known browser an app is: by its bundle identifier, or by its name for a browser whose

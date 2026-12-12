@@ -12,10 +12,38 @@ export function icon(path: string): SVGSVGElement {
   svg.append(p);
   return svg;
 }
+/**
+ * An SVG from fixed markup of the caller's own (never page or user content). Parsed as its own
+ * document rather than set through innerHTML, which Firefox's add-on linter rejects.
+ */
+export function svgMarkup(viewBox: string, markup: string): SVGSVGElement {
+  const doc = new DOMParser().parseFromString(
+    `<svg xmlns="${SVG_NS}" viewBox="${viewBox}" aria-hidden="true">${markup}</svg>`,
+    "image/svg+xml",
+  );
+  return document.importNode(doc.documentElement, true) as unknown as SVGSVGElement;
+}
+export const CHEVRON_BACK =
+  "M15.03 4.97a.75.75 0 0 1 0 1.06L9.06 12l5.97 5.97a.75.75 0 1 1-1.06 1.06l-6.5-6.5a.75.75 0 0 1 0-1.06l6.5-6.5a.75.75 0 0 1 1.06 0Z";
+export const CHEVRON_FORWARD =
+  "M8.97 4.97a.75.75 0 0 1 1.06 0l6.5 6.5a.75.75 0 0 1 0 1.06l-6.5 6.5a.75.75 0 1 1-1.06-1.06L14.94 12 8.97 6.03a.75.75 0 0 1 0-1.06Z";
+export const CHEVRON_DOWN =
+  "M4.97 8.97a.75.75 0 0 1 1.06 0L12 14.94l5.97-5.97a.75.75 0 1 1 1.06 1.06l-6.5 6.5a.75.75 0 0 1-1.06 0l-6.5-6.5a.75.75 0 0 1 0-1.06Z";
+export const SHIELD =
+  "M11.7 2.08a.75.75 0 0 1 .6 0l7.5 3.2a.75.75 0 0 1 .45.69v5.3c0 4.9-3.2 9.05-8.05 10.67a.75.75 0 0 1-.4 0C6.95 20.32 3.75 16.17 3.75 11.27v-5.3a.75.75 0 0 1 .45-.69l7.5-3.2Z";
+/** A safe with a dial, on its feet: Strongbox's tile (an original glyph, not its logo). */
+export const SAFE =
+  "M6 4h12a2.5 2.5 0 0 1 2.5 2.5V17a2.5 2.5 0 0 1-2.5 2.5H6A2.5 2.5 0 0 1 3.5 17V6.5A2.5 2.5 0 0 1 6 4Zm6 4.5a3.25 3.25 0 1 0 0 6.5 3.25 3.25 0 0 0 0-6.5Zm0 2.15a1.1 1.1 0 1 0 0 2.2 1.1 1.1 0 0 0 0-2.2ZM6 19.5h2.5V21a.5.5 0 0 1-.5.5H6.5A.5.5 0 0 1 6 21v-1.5Zm9.5 0H18V21a.5.5 0 0 1-.5.5H16a.5.5 0 0 1-.5-.5v-1.5Z";
 export const KEY =
   "M12 1.75a5.25 5.25 0 0 1 1.5 10.28v1.72h1.9a.6.6 0 0 1 .6.6v1.3a.6.6 0 0 1-.6.6h-1.9v.75h1.4a.6.6 0 0 1 .6.6v1.3a.6.6 0 0 1-.6.6h-1.4v.6a.8.8 0 0 1-.23.56l-.7.7a.8.8 0 0 1-1.14 0l-.7-.7a.8.8 0 0 1-.23-.56v-8.15A5.25 5.25 0 0 1 12 1.75Zm0 2.25a1.75 1.75 0 1 0 0 3.5 1.75 1.75 0 0 0 0-3.5Z";
 export const LOCK =
   "M12 2a5 5 0 0 1 5 5v2.5h.5a2 2 0 0 1 2 2V20a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2v-8.5a2 2 0 0 1 2-2H7V7a5 5 0 0 1 5-5Zm0 1.75A3.25 3.25 0 0 0 8.75 7v2.5h6.5V7A3.25 3.25 0 0 0 12 3.75Z";
+/** LOCK with its shackle open: a page that isn't secure (docs/local-http.md). */
+export const OPEN_LOCK =
+  "M17.5 9.5a2 2 0 0 1 2 2V20a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2v-8.5a2 2 0 0 1 2-2h11ZM17 9.5V7A5 5 0 0 0 7 7v.75a.875.875 0 0 0 1.75 0V7a3.25 3.25 0 0 1 6.5 0v2.5H17Z";
+/** Three lines: a handle a row is dragged by. */
+export const GRIP =
+  "M4.75 7h14.5a.75.75 0 0 1 0 1.5H4.75a.75.75 0 0 1 0-1.5Zm0 4.25h14.5a.75.75 0 0 1 0 1.5H4.75a.75.75 0 0 1 0-1.5Zm0 4.25h14.5a.75.75 0 0 1 0 1.5H4.75a.75.75 0 0 1 0-1.5Z";
 export const CHECK =
   "M12 2.5a9.5 9.5 0 1 1 0 19 9.5 9.5 0 0 1 0-19Zm4.03 6.22a.75.75 0 0 0-1.06.03l-4.2 4.5-1.74-1.74a.75.75 0 1 0-1.06 1.06l2.29 2.29a.75.75 0 0 0 1.08-.02l4.72-5.06a.75.75 0 0 0-.03-1.06Z";
 export const PERSON =
@@ -36,3 +64,15 @@ export const TIMER =
 /** A warning triangle: a suggested password the site's rules made weaker than usual. */
 export const WARNING =
   "M10.27 3.5a2 2 0 0 1 3.46 0l8.2 14.25a2 2 0 0 1-1.73 3H3.8a2 2 0 0 1-1.73-3L10.27 3.5ZM11.1 8.5h1.8l-.3 6h-1.2l-.3-6Zm.9 7.5a1.1 1.1 0 1 0 0 2.2 1.1 1.1 0 0 0 0-2.2Z";
+/** Three dots: anything else. */
+export const MORE =
+  "M5.5 10.25a1.75 1.75 0 1 1 0 3.5 1.75 1.75 0 0 1 0-3.5Zm6.5 0a1.75 1.75 0 1 1 0 3.5 1.75 1.75 0 0 1 0-3.5Zm6.5 0a1.75 1.75 0 1 1 0 3.5 1.75 1.75 0 0 1 0-3.5Z";
+/** A person with a key: a passkey. */
+export const PASSKEY =
+  "M9 3a4 4 0 1 1 0 8 4 4 0 0 1 0-8Zm0 1.75a2.25 2.25 0 1 0 0 4.5 2.25 2.25 0 0 0 0-4.5ZM2 19.25c0-3 3.1-5.25 7-5.25 1.1 0 2.15.18 3.08.5a.75.75 0 0 1-.5 1.42A7.6 7.6 0 0 0 9 15.5c-3.3 0-5.5 1.8-5.5 3.75a.75.75 0 0 1-1.5 0ZM18 6.75a3.25 3.25 0 0 1 .75 6.41V14h1a.5.5 0 0 1 .5.5v1a.5.5 0 0 1-.5.5h-1v1h.75a.5.5 0 0 1 .5.5v1a.5.5 0 0 1-.5.5h-.75v.75a.75.75 0 0 1-1.5 0v-6.59A3.25 3.25 0 0 1 18 6.75Zm0 1.75a1.25 1.25 0 1 0 0 2.5 1.25 1.25 0 0 0 0-2.5Z";
+/** A contact card: the browser's saved addresses. */
+export const CONTACT_CARD =
+  "M4.5 4.5h15A2.5 2.5 0 0 1 22 7v10a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 1 2 17V7a2.5 2.5 0 0 1 2.5-2.5Zm0 1.75a.75.75 0 0 0-.75.75v10c0 .41.34.75.75.75h15c.41 0 .75-.34.75-.75V7a.75.75 0 0 0-.75-.75h-15ZM8.5 8a2 2 0 1 1 0 4 2 2 0 0 1 0-4Zm-3.5 8.25c0-1.6 1.6-2.75 3.5-2.75s3.5 1.15 3.5 2.75a.5.5 0 0 1-.5.5h-6a.5.5 0 0 1-.5-.5ZM14 9.25h4a.75.75 0 0 1 0 1.5h-4a.75.75 0 0 1 0-1.5Zm0 3.5h4a.75.75 0 0 1 0 1.5h-4a.75.75 0 0 1 0-1.5Z";
+/** A payment card, with its stripe. */
+export const PAYMENT_CARD =
+  "M4.5 4.5h15A2.5 2.5 0 0 1 22 7v10a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 1 2 17V7a2.5 2.5 0 0 1 2.5-2.5Zm-.75 6.5v6c0 .41.34.75.75.75h15c.41 0 .75-.34.75-.75v-6H3.75Zm.75-4.75a.75.75 0 0 0-.75.75v1h16.5V7a.75.75 0 0 0-.75-.75h-15ZM6 14.25h4a.75.75 0 0 1 0 1.5H6a.75.75 0 0 1 0-1.5Z";

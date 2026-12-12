@@ -43,14 +43,12 @@ for (;;) {
         `${JSON.stringify({ type: "launch", url: (message as HelperMessage).searchQueryURL ?? "" })}\n`,
       );
     }
-    const msg = (message as HelperMessage).msg as { QID?: string } | undefined;
-    if (logPath && (message as HelperMessage).cmd === Command.Handshake && msg?.QID === "m0") {
-      appendFileSync(logPath, `${JSON.stringify({ type: "code" })}\n`);
-    }
     if (logPath && (message as HelperMessage).cmd === Command.GetPasswordForLoginName) {
       appendFileSync(logPath, `${JSON.stringify({ type: "password-read" })}\n`);
     }
-    for (const reply of await helper.handle(message as HelperMessage)) {
+    // like the real helper, quit on a request it can't take (see HelperQuit)
+    const replies = await helper.handle(message as HelperMessage).catch(() => process.exit(1));
+    for (const reply of replies) {
       await Bun.write(Bun.stdout, encodeFrame(reply));
     }
     if (logPath) {

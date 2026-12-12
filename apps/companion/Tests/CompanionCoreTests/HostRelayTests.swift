@@ -8,6 +8,10 @@ private struct StubAgent: HostRelay.Agent {
     var codeResult: Result<String, CompanionError> = .success("123456")
     var emailsResult: Result<[String], CompanionError> = .success(["jane@example.com"])
     var update: String?
+    var keysStatus = UnlockKeysStatus(biometrics: true, browserSupported: true)
+    var unlockKey: Result<Data, CompanionError> = .success(Data(repeating: 7, count: 64))
+    var keepError: CompanionError?
+    var strongbox: Result<StrongboxLink.State, CompanionError> = .success(.linked)
     var reported = Recorder()
     func status() async -> Result<Bool, CompanionError> { statusResult }
     func myEmails() async -> Result<[String], CompanionError> { emailsResult }
@@ -17,6 +21,20 @@ private struct StubAgent: HostRelay.Agent {
         reported.add(blocked ? "blocked" : "ok")
         return true
     }
+    func unlockKeysStatus() async -> UnlockKeysStatus { keysStatus }
+    func keepUnlockKey(account: String, key: Data) async -> CompanionError? {
+        reported.add("keep \(account) \(key.count)")
+        return keepError
+    }
+    func readUnlockKey(account: String) async -> Result<Data, CompanionError> {
+        reported.add("read \(account)")
+        return unlockKey
+    }
+    func forgetUnlockKey(account: String) async -> Bool {
+        reported.add("forget \(account)")
+        return true
+    }
+    func linkStrongbox() async -> Result<StrongboxLink.State, CompanionError> { strongbox }
 }
 
 private final class Recorder: @unchecked Sendable {
@@ -29,6 +47,20 @@ private func json(_ response: HostResponse) -> [String: Any] {
 }
 
 @Suite struct HostRelayTests {
+    @Test func linksStrongboxSayingHowItWent() async {
+        for state in [StrongboxLink.State.linked, .notInstalled, .autofillOff] {
+            let relay = HostRelay(agent: StubAgent(strongbox: .success(state)))
+            let reply = json(await relay.handle(Data(#"{"type":"link-strongbox"}"#.utf8)))
+            #expect(reply["ok"] as? Bool == true)
+            #expect(reply["strongbox"] as? String == state.rawValue)
+            #expect((reply["version"] as? Int ?? 0) >= 7)
+        }
+        let refused = HostRelay(agent: StubAgent(strongbox: .failure(.untrustedCaller)))
+        let reply = json(await refused.handle(Data(#"{"type":"link-strongbox"}"#.utf8)))
+        #expect(reply["ok"] as? Bool == false)
+        #expect(reply["error"] as? String == "untrusted-caller")
+    }
+
     @Test func helloReportsAccessibility() async {
         let relay = HostRelay(agent: StubAgent(statusResult: .success(false)))
         let reply = json(await relay.handle(Data(#"{"type":"hello"}"#.utf8)))
@@ -90,6 +122,70 @@ private func json(_ response: HostResponse) -> [String: Any] {
         let reply = json(await HostRelay(agent: agent).handle(Data(#"{"type":"helper-status"}"#.utf8)))
         #expect(reply["ok"] as? Bool == false)
         #expect(agent.reported.values.isEmpty)
+    }
+
+    @Test func helloReportsTouchID() async {
+        let reply = json(
+            await HostRelay(agent: StubAgent(keysStatus: .init(biometrics: false, browserSupported: true))).handle(
+                Data(#"{"type":"hello"}"#.utf8)))
+        #expect(reply["biometrics"] as? Bool == false)
+        #expect(reply["browserSupported"] as? Bool == true)
+        #expect(HostResponse.protocolVersion >= 6)
+    }
+
+    @Test func keepsUnlockKeys() async {
+        let agent = StubAgent()
+        let key = Data(repeating: 1, count: 64).base64EncodedString()
+        let request = #"{"type":"keep-unlock-key","account":"bitwarden-1a2b3c4d","key":"\#(key)"}"#
+        #expect(json(await HostRelay(agent: agent).handle(Data(request.utf8)))["ok"] as? Bool == true)
+        #expect(agent.reported.values == ["keep bitwarden-1a2b3c4d 64"])
+    }
+
+    @Test func relaysUnlockKeysAndTheirErrors() async {
+        let reply = json(
+            await HostRelay(agent: StubAgent()).handle(Data(#"{"type":"unlock-key","account":"a1"}"#.utf8)))
+        #expect(reply["key"] as? String == Data(repeating: 7, count: 64).base64EncodedString())
+        let changed = HostRelay(agent: StubAgent(unlockKey: .failure(.touchIDChanged)))
+        let failed = json(await changed.handle(Data(#"{"type":"unlock-key","account":"a1"}"#.utf8)))
+        #expect(failed["ok"] as? Bool == false)
+        #expect(failed["error"] as? String == "touch-id-changed")
+        let refused = HostRelay(agent: StubAgent(keepError: .cancelled))
+        let key = Data(repeating: 1, count: 64).base64EncodedString()
+        let keep = #"{"type":"keep-unlock-key","account":"a1","key":"\#(key)"}"#
+        #expect(json(await refused.handle(Data(keep.utf8)))["error"] as? String == "cancelled")
+    }
+
+    @Test func forgetsUnlockKeys() async {
+        let agent = StubAgent()
+        let reply = json(
+            await HostRelay(agent: agent).handle(Data(#"{"type":"forget-unlock-key","account":"a1"}"#.utf8)))
+        #expect(reply["ok"] as? Bool == true)
+        #expect(agent.reported.values == ["forget a1"])
+    }
+
+    @Test func rejectsBadUnlockKeyRequests() async {
+        let agent = StubAgent()
+        let relay = HostRelay(agent: agent)
+        let short = Data(repeating: 1, count: 32).base64EncodedString()
+        let long = Data(repeating: 1, count: 64).base64EncodedString()
+        for request in [
+            #"{"type":"keep-unlock-key","account":"a1","key":"\#(short)"}"#,
+            #"{"type":"keep-unlock-key","account":"a1"}"#,
+            #"{"type":"keep-unlock-key","account":"../a1","key":"\#(long)"}"#,
+            #"{"type":"unlock-key"}"#,
+            #"{"type":"unlock-key","account":"a/1"}"#,
+            #"{"type":"forget-unlock-key","account":""}"#,
+        ] {
+            #expect(json(await relay.handle(Data(request.utf8)))["ok"] as? Bool == false)
+        }
+        #expect(agent.reported.values.isEmpty)
+    }
+
+    @Test func unlockKeyAccounts() {
+        #expect(UnlockKey.isValid(account: "bitwarden-1a2b3c4d"))
+        #expect(!UnlockKey.isValid(account: "bitwarden/1"))
+        #expect(!UnlockKey.isValid(account: "bitwärden"))
+        #expect(!UnlockKey.isValid(account: String(repeating: "a", count: 65)))
     }
 
     @Test func rejectsUnknownRequests() async {

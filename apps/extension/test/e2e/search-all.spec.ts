@@ -1,0 +1,130 @@
+// The popup's search over every saved login (docs/view-all.md): a bank login filled on another
+// site's page after the user said so, and offered there on the sign-in's next steps.
+import type { BrowserContext, Page } from "@playwright/test";
+import { totp } from "../../../../packages/otp/src/totp.ts";
+import { words } from "../support/messages.ts";
+import { choose, type Envelope, expect, extensionPage, menuFrame, PAIRING_CODE, test } from "./fixtures.ts";
+
+const BANK_SECRET = "JBSWY3DPEHPK3PXP";
+
+test.use({
+  vaultEntries: [
+    [
+      { hostname: "localhost", username: "e2e-user", password: "e2e-pass" },
+      { hostname: "my-bank.test", username: "12345678", password: "bank-pw", totp: { secret: BANK_SECRET } },
+    ],
+    { scope: "test" },
+  ],
+});
+
+/** One of our pages in a tab (see extensionPage), and the id of a tab the test opened. */
+async function ourPage(context: BrowserContext) {
+  const { page, ask } = await extensionPage(context);
+  const tabOf = (site: Page) =>
+    page.evaluate(async (url) => {
+      const { chrome } = globalThis as unknown as {
+        chrome: { tabs: { query(q: unknown): Promise<{ id: number; url: string }[]> } };
+      };
+      return (await chrome.tabs.query({})).find((tab) => tab.url === url)?.id;
+    }, site.url());
+  return { page, ask, tabOf };
+}
+
+/** Unlocks from the inline menu of the field `selector`, then closes the menu. */
+async function unlock(page: Page, selector: string) {
+  await page.locator(selector).click();
+  const menu = await menuFrame(page);
+  await choose(menu, words("menu_unlock_passwords"));
+  await menu.getByRole("textbox", { name: words("verification_code_field") }).fill(PAIRING_CODE);
+  await expect(menu.getByText("e2e-user")).toBeVisible();
+  await page.locator(selector).press("Escape");
+}
+
+type Found = { ref: string; username: string; site?: string; thisSite: boolean };
+
+async function findBank(ask: (m: Record<string, unknown>) => Promise<Envelope>, tabId: number | undefined) {
+  const reply = await ask({ type: "search-logins", query: "my-bank.test", tabId });
+  expect(reply.ok).toBe(true);
+  const { hostname, logins } = reply.value as { hostname?: string; logins: Found[] };
+  expect(hostname).toBe("localhost");
+  expect(logins).toEqual([expect.objectContaining({ username: "12345678", site: "my-bank.test", thisSite: false })]);
+  return logins[0] as Found;
+}
+
+test("fills a login of another site once asked, and the sign-in's next step offers it", async ({
+  context,
+  siteUrl,
+  passwordReads,
+}) => {
+  const site = await context.newPage();
+  await site.goto(`${siteUrl}/two-step.html`);
+  await unlock(site, "#email");
+  const { ask, tabOf } = await ourPage(context);
+  const tabId = await tabOf(site);
+
+  // part of a name finds nothing with Apple Passwords: it looks up sites typed in full only
+  const partial = await ask({ type: "search-logins", query: "my-bank", tabId });
+  expect((partial.value as { logins: Found[] }).logins).toEqual([]);
+
+  const bank = await findBank(ask, tabId);
+  // the username step: just the username, no password read yet
+  expect(await ask({ type: "fill-found", tabId, hostname: "localhost", login: bank })).toEqual({
+    ok: true,
+    value: { result: "filled" },
+  });
+  await expect(site.locator("#email")).toHaveValue("12345678");
+  expect(passwordReads()).toBe(0);
+
+  // the password step offers the linked login first, and fills it without asking again
+  await site.locator("#next").click();
+  await site.locator("#password").click();
+  const menu = await menuFrame(site);
+  await choose(menu, "12345678");
+  await expect(site.locator("#password")).toHaveValue("bank-pw");
+
+  // another tab on the same site isn't linked
+  const other = await context.newPage();
+  await other.goto(`${siteUrl}/two-step.html`);
+  await other.locator("#email").click();
+  const otherMenu = await menuFrame(other);
+  await expect(otherMenu.getByText("e2e-user")).toBeVisible();
+  await expect(otherMenu.getByText("12345678")).toHaveCount(0);
+});
+
+test("fills nothing once the page is on another site than the one asked about", async ({ context, siteUrl }) => {
+  const site = await context.newPage();
+  await site.goto(`${siteUrl}/login.html`);
+  await unlock(site, "#user");
+  const { ask, tabOf } = await ourPage(context);
+  const tabId = await tabOf(site);
+  const bank = await findBank(ask, tabId);
+  expect(await ask({ type: "fill-found", tabId, hostname: "elsewhere.test", login: bank })).toEqual({
+    ok: true,
+    value: { result: "origin-mismatch" },
+  });
+  await expect(site.locator("#user")).toHaveValue("");
+  await expect(site.locator("#pass")).toHaveValue("");
+});
+
+test("offers the linked login's verification codes on the next step", async ({ context, siteUrl }) => {
+  const site = await context.newPage();
+  await site.goto(`${siteUrl}/two-factor.html`);
+  await unlock(site, "#user");
+  const { ask, tabOf } = await ourPage(context);
+  const tabId = await tabOf(site);
+  const bank = await findBank(ask, tabId);
+  expect((await ask({ type: "fill-found", tabId, hostname: "localhost", login: bank })).value).toEqual({
+    result: "filled",
+  });
+  await expect(site.locator("#pass")).toHaveValue("bank-pw");
+  await site.locator("#sign-in-button").click();
+  await site.locator("#code").click();
+  const menu = await menuFrame(site);
+  await choose(menu, "12345678 · my-bank.test");
+  // the code is filled after the menu closes
+  await expect(site.locator("#code")).not.toHaveValue("");
+  const now = Date.now();
+  expect([await totp(BANK_SECRET, now), await totp(BANK_SECRET, now - 30_000)]).toContain(
+    await site.locator("#code").inputValue(),
+  );
+});

@@ -26,7 +26,7 @@ import {
   SRP_WITH_RFC_VERIFICATION,
 } from "./messages.ts";
 import { SecureChannel } from "./secure-channel.ts";
-import { isSameSite } from "./sites.ts";
+import { isSameHost, isSameSite } from "./sites.ts";
 import { SrpClient } from "./srp.ts";
 
 /** A native-messaging port. Implemented with `runtime.connectNative` in the extension. */
@@ -52,11 +52,21 @@ export class ProtocolError extends Error {
       /** A newer request of the same kind replaced this one (see getPassword). */
       | "superseded"
       | "server-proof-mismatch"
-      | "query-failed",
+      | "query-failed"
+      /** A request the helper can't take: it quits on an empty site, ending the session. */
+      | "invalid-request",
   ) {
     super(message);
     this.name = "ProtocolError";
   }
+}
+
+/**
+ * Apple's helper quits on a query with an empty site (or none), which ends the session: a new
+ * code is needed. So one is never sent.
+ */
+function assertHostname(hostname: string) {
+  if (hostname.trim() === "") throw new ProtocolError("no site to look up", "invalid-request");
 }
 
 export interface Login {
@@ -272,6 +282,7 @@ export class ApplePasswordsClient {
   /** Lists saved logins for a hostname, without passwords. */
   getLogins(hostname: string, tab: { tabId: number; frameId?: number }): Promise<Login[]> {
     return this.#serialized("logins", async () => {
+      assertHostname(hostname);
       const reply = await this.#query(Command.GetLoginNamesForUrl, hostname, tab, {
         ACT: Action.GhostSearch,
         URL: hostname,
@@ -284,15 +295,18 @@ export class ApplePasswordsClient {
   /**
    * Reads one password. No timeout: macOS may ask for Touch ID or the login password before the
    * helper answers. With that prompt dismissed, the helper never answers, so a newer read replaces
-   * one still waiting instead of queueing behind it.
+   * one still waiting instead of queueing behind it. `site`: the saved site of the login chosen,
+   * when one username is saved on several of the sites the helper offers here.
    */
   getPassword(
     hostname: string,
     username: string,
     tab: { tabId: number; frameId?: number },
+    site?: string,
   ): Promise<Credential | undefined> {
     // not serialized: a new read replaces one still waiting (see #request)
     return (async () => {
+      assertHostname(hostname);
       const reply = await this.#query(
         Command.GetPasswordForLoginName,
         hostname,
@@ -302,9 +316,35 @@ export class ApplePasswordsClient {
       );
       // Replies carry no id: a late answer to a replaced read could arrive now. Use only the
       // password of the login asked for, on the site asked for.
-      const entry = reply.Entries?.find(
-        (e) => (e.USR ?? "") === username && (e.sites ?? []).some((site) => isSameSite(site, hostname)),
-      );
+      const entries = (reply.Entries ?? []).filter((e) => (e.USR ?? "") === username);
+      const here = (e: LoginEntry) => (e.sites ?? []).some((saved) => isSameSite(saved, hostname));
+      // Apple also offers logins saved on a sibling subdomain or a related domain (one saved for
+      // myaccount.google.com on accounts.google.com). Accept one only if the helper lists it for
+      // this page right now: a late answer for another site isn't among those.
+      let listed: string[] | undefined;
+      const offered = async (e: LoginEntry) => {
+        listed ??= (await this.getLogins(hostname, tab))
+          .filter((login) => login.username === username)
+          .flatMap((login) => login.sites);
+        const sites = listed;
+        return (e.sites ?? []).some((saved) => sites.some((other) => isSameSite(saved, other)));
+      };
+      // the login chosen first, then this site's, then one offered from a sibling
+      const chosen = site === undefined ? [] : entries.filter((e) => (e.sites ?? []).some((s) => isSameHost(s, site)));
+      let entry: LoginEntry | undefined;
+      for (const e of chosen) {
+        if (here(e) || (await offered(e))) {
+          entry = e;
+          break;
+        }
+      }
+      entry ??= entries.find(here);
+      for (const e of entry ? [] : entries) {
+        if (await offered(e)) {
+          entry = e;
+          break;
+        }
+      }
       if (!entry && reply.Entries?.length) throw invalid("reply for another site or login");
       if (!entry || typeof entry.PWD !== "string") return undefined;
       return { username, password: entry.PWD };

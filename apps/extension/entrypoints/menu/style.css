@@ -14,16 +14,26 @@ body {
   overscroll-behavior: none;
 }
 
-.panel {
-  margin: 0;
-  padding: 5px;
+/* the border and background fill the whole frame, which is a spare pixel taller than the list (see
+   reportSize): on the list itself, its bottom border would sit above the frame's edge, a double line */
+html {
+  height: 100%;
   border: 1px solid var(--separator);
   border-radius: 10px;
   background: var(--surface);
+}
+
+body {
+  height: 100%;
+}
+
+.panel {
+  margin: 0;
+  padding: 5px;
   display: grid;
   gap: 1px;
   /* the frame is capped (see MenuHost), so long lists scroll inside it, without scrolling the page */
-  max-height: 100vh;
+  max-height: 100%;
   overflow-y: auto;
   /* stop at the ends, without the elastic bounce: it's a dropdown */
   overscroll-behavior: none;
@@ -33,6 +43,16 @@ body {
 .above .panel {
   display: flex;
   flex-direction: column-reverse;
+}
+
+/* a footer reaches the edge itself: space under it would show the list scrolling past */
+.panel:has(.menu-footer) {
+  padding-bottom: 0;
+}
+
+.above .panel:has(.menu-footer) {
+  padding-top: 0;
+  padding-bottom: 5px;
 }
 
 .row {
@@ -74,6 +94,53 @@ body {
   padding-left: 35px;
   color: var(--text-secondary);
   font-size: 12px;
+}
+
+/* a login's initial with the badge of the account it's from, as in the popup */
+.avatar {
+  position: relative;
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.avatar.glyph > svg {
+  width: 16px;
+  height: 16px;
+  color: inherit;
+}
+
+.row:is(:hover, :focus-visible) .avatar {
+  --badge-ring: var(--accent);
+  background: var(--accent-text);
+  color: var(--accent);
+}
+
+/* below a long list, in view: pinned to the bottom (to the top, above its field) */
+.menu-footer {
+  position: sticky;
+  z-index: 1;
+  bottom: 0;
+  display: grid;
+  gap: 1px;
+  margin: 0 -5px;
+  padding: 0 5px 5px;
+  background: var(--surface);
+}
+
+.above .menu-footer {
+  top: 0;
+  bottom: auto;
+  display: flex;
+  flex-direction: column-reverse;
+  margin: 0 -5px;
+  padding: 5px 5px 0;
 }
 
 .separator {
@@ -207,7 +274,7 @@ body {
   }
 }
 
-/* a quiet text button, e.g. "Show code again" under the code box */
+/* a quiet text button, e.g. "Show Code Again" under the code box */
 .link {
   justify-self: center;
   margin: 0 0 4px;

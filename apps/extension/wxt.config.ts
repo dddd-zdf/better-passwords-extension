@@ -3,7 +3,15 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "wxt";
-import { DISPLAY_NAME, EXTENSION_PUBLIC_KEY, FILL_MATCHES, FIREFOX_EXTENSION_ID, STORE_TITLE } from "./src/config.ts";
+import { DISPLAY_NAME, EXTENSION_PUBLIC_KEY, FILL_MATCHES, FIREFOX_EXTENSION_ID } from "./src/config.ts";
+
+const EXTENSION_CSP =
+  // wasm: Argon2id, for Bitwarden accounts that derive their key with it (hash-wasm)
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; img-src 'self' data:; " +
+  // iCloud for Hide My Email; Bitwarden's servers, which may be self-hosted anywhere (on a home
+  // network, over plain http). `script-src` is what keeps other code out of the extension.
+  "connect-src 'self' https: http:; " +
+  "frame-src 'self' betterpasswords:";
 
 // Give the Windows fork its own Chrome ID so it can be loaded beside the store build.
 const windowsPairingFork = process.env.WXT_WINDOWS_PAIRING_FORK === "1";
@@ -68,9 +76,16 @@ export default defineConfig({
   manifest: ({ browser }) => {
     const isWindowsPairingFork = windowsPairingFork && browser === "chrome";
     return {
-      name: isWindowsPairingFork ? "Better Passwords - Windows pairing" : STORE_TITLE,
+      // the stores' title and summary, in the browser's language (public/_locales). Other password
+      // managers go in the description, never the name (their trademark rules).
+      name: isWindowsPairingFork
+        ? "Better Passwords - Windows pairing"
+        : browser === "firefox"
+          ? "__MSG_store_title_firefox__"
+          : "__MSG_store_title__",
       short_name: DISPLAY_NAME,
-      description: "Fill passwords from Apple Passwords, pairing far less often.",
+      description: "__MSG_store_summary__",
+      default_locale: "en",
       permissions: [
         "nativeMessaging",
         "storage",
@@ -80,25 +95,45 @@ export default defineConfig({
         "scripting",
         // while Hide My Email is on, sets icloud.com's Origin on our own requests to iCloud
         "declarativeNetRequestWithHostAccess",
+        // Chromium: clears a copied password from the clipboard, from an offscreen document
+        // (src/clipboard.ts). Neither shows a warning when installing.
+        ...(browser === "firefox" ? [] : ["offscreen", "clipboardWrite"]),
+        // Chromium: an open lock on the toolbar icon on local http sign-in pages, checked by the
+        // browser without running there (src/background/toolbar-hint.ts). No warning when installing.
+        ...(browser === "firefox" ? [] : ["declarativeContent"]),
       ],
       // the inline menu reads the page's URL and runs on login pages
       host_permissions: FILL_MATCHES,
+      // a self-hosted Bitwarden server on plain http, asked for (that server only) when signing in;
+      // Firefox's build is MV2, which lists hosts with the other permissions
+      ...(browser === "firefox"
+        ? // clipboardWrite: clears a copied password, asked for on the first copy (src/clipboard.ts)
+          { optional_permissions: ["http://*/*", "clipboardWrite"] }
+        : { optional_host_permissions: ["http://*/*"] }),
       // Chromium: reachable only at a per-session URL, so pages can't load (or probe for) the menu
       web_accessible_resources: [
         {
-          resources: ["menu.html"],
-          matches: FILL_MATCHES,
+          // the inline menu, the card asking to save a login, and the one offering passkeys
+          resources: ["menu.html", "save.html", "passkey.html"],
+          // and the local http hosts the user allows filling on (docs/local-http.md), which can't be
+          // listed ahead; a page can't find the menu's per-session URL, nor use a copy (see access.ts)
+          matches: ["https://*/*", "http://*/*"],
           ...(browser === "firefox" ? {} : { use_dynamic_url: true }),
         },
       ],
       action: { default_title: DISPLAY_NAME },
+      // Extension pages and the worker load only our own code: no remote, inline or eval'd scripts.
+      content_security_policy: browser === "firefox" ? EXTENSION_CSP : { extension_pages: EXTENSION_CSP },
       ...(browser === "firefox"
         ? {
             browser_specific_settings: {
               gecko: {
                 id: FIREFOX_EXTENSION_ID,
                 strict_min_version: "142.0",
-                // Mozilla's transmission rules include the local native password helper.
+                // Mozilla's transmission rules include the local native password helper. Bitwarden
+                // gets the same two: the account's email and password hash, tokens and the
+                // encrypted vault (authentication), and saved logins' site addresses (browsing).
+                // The optional ones are Hide My Email's, asked for when it's turned on.
                 data_collection_permissions: {
                   required: ["authenticationInfo", "browsingActivity"],
                   optional: ["personallyIdentifyingInfo", "websiteContent"],

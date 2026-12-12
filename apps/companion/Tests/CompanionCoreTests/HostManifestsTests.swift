@@ -79,6 +79,116 @@ func makeBrowserFolder(_ path: String, in support: URL) throws {
         #expect(HostManifests.sharing(search, in: support).map(\.name) == ["Chromium", "Search"])
     }
 
+    @Test func orionUsesChromesFolderWithoutLookingLikeChrome() throws {
+        let support = try temporarySupport(with: ["Orion"])
+        defer { try? FileManager.default.removeItem(at: support) }
+
+        let done = try HostManifests.install(hostPath: "/h", support: support)
+        #expect(done.map(\.name) == ["Orion"])
+        let chrome = support.appendingPathComponent("Google/Chrome/NativeMessagingHosts")
+        #expect(
+            FileManager.default.fileExists(
+                atPath: chrome.appendingPathComponent("io.github.fanckush.betterpasswords.companion.json").path))
+        // the folder made for Orion's manifests isn't a Chrome install
+        #expect(HostManifests.installed(in: support).map(\.name) == ["Orion"])
+        #expect(HostManifests.connected(hostPath: "/h", support: support).map(\.name) == ["Orion"])
+        #expect(HostManifests.browser(bundleID: "com.kagi.kagimacOS", name: "Orion")?.name == "Orion")
+    }
+
+    @Test func aRealChromeSharesItsFolderWithOrion() throws {
+        let support = try temporarySupport(with: ["Orion", "Google/Chrome"])
+        defer { try? FileManager.default.removeItem(at: support) }
+
+        try HostManifests.install(hostPath: "/h", support: support)
+        let orion = HostManifests.browsers.first { $0.name == "Orion" }!
+        #expect(HostManifests.sharing(orion, in: support).map(\.name) == ["Google Chrome", "Orion"])
+    }
+
+    @Test func braveUsesChromesFolder() throws {
+        let support = try temporarySupport(with: ["BraveSoftware/Brave-Origin"])
+        defer { try? FileManager.default.removeItem(at: support) }
+
+        #expect(try HostManifests.install(hostPath: "/h", support: support).map(\.name) == ["Brave Origin"])
+        let chrome = support.appendingPathComponent("Google/Chrome/NativeMessagingHosts")
+        #expect(
+            FileManager.default.fileExists(
+                atPath: chrome.appendingPathComponent("io.github.fanckush.betterpasswords.companion.json").path))
+        #expect(HostManifests.connected(hostPath: "/h", support: support).map(\.name) == ["Brave Origin"])
+    }
+
+    @Test func egoLiteUsesChromesFolder() throws {
+        let support = try temporarySupport(with: ["Citro Labs/ego lite"])
+        defer { try? FileManager.default.removeItem(at: support) }
+
+        #expect(try HostManifests.install(hostPath: "/h", support: support).map(\.name) == ["ego lite"])
+        let chrome = support.appendingPathComponent("Google/Chrome/NativeMessagingHosts")
+        #expect(
+            FileManager.default.fileExists(
+                atPath: chrome.appendingPathComponent("io.github.fanckush.betterpasswords.companion.json").path))
+        #expect(HostManifests.connected(hostPath: "/h", support: support).map(\.name) == ["ego lite"])
+    }
+
+    @Test func phiUsesItsBundleIDFolder() throws {
+        let support = try temporarySupport(with: ["com.phibrowser.Mac", "com.phibrowser.canary.Mac"])
+        defer { try? FileManager.default.removeItem(at: support) }
+
+        #expect(try HostManifests.install(hostPath: "/h", support: support).map(\.name) == ["Phi", "Phi Canary"])
+        let phi = support.appendingPathComponent("com.phibrowser.Mac/NativeMessagingHosts")
+        #expect(
+            FileManager.default.fileExists(
+                atPath: phi.appendingPathComponent("io.github.fanckush.betterpasswords.bridge.json").path))
+        #expect(HostManifests.connected(hostPath: "/h", support: support).map(\.name) == ["Phi", "Phi Canary"])
+    }
+
+    @Test func cometUsesChromesFolderWithoutFallingBack() throws {
+        let support = try temporarySupport(with: ["Comet"])
+        defer { try? FileManager.default.removeItem(at: support) }
+
+        #expect(try HostManifests.install(hostPath: "/h", support: support).map(\.name) == ["Comet"])
+        let chrome = support.appendingPathComponent("Google/Chrome/NativeMessagingHosts")
+        #expect(
+            FileManager.default.fileExists(
+                atPath: chrome.appendingPathComponent("io.github.fanckush.betterpasswords.bridge.json").path))
+        #expect(
+            !FileManager.default.fileExists(atPath: support.appendingPathComponent("Comet/NativeMessagingHosts").path))
+        #expect(HostManifests.installed(in: support).map(\.name) == ["Comet"])
+        #expect(HostManifests.connected(hostPath: "/h", support: support).map(\.name) == ["Comet"])
+    }
+
+    @Test func chatGPTUsesTheOpenAIFolder() throws {
+        let support = try temporarySupport(with: ["Codex"])
+        defer { try? FileManager.default.removeItem(at: support) }
+
+        #expect(try HostManifests.install(hostPath: "/h", support: support).map(\.name) == ["ChatGPT"])
+        let openAI = support.appendingPathComponent("OpenAI/Codex/NativeMessagingHosts")
+        #expect(
+            FileManager.default.fileExists(
+                atPath: openAI.appendingPathComponent("io.github.fanckush.betterpasswords.bridge.json").path))
+        #expect(HostManifests.connected(hostPath: "/h", support: support).map(\.name) == ["ChatGPT"])
+    }
+
+    @Test func braveUsesItsOwnFolderWhenChromesCantBeCreated() throws {
+        // Brave reads its own folder when it can't create Chrome's, as when the Google folder is locked
+        let support = try temporarySupport(with: ["BraveSoftware/Brave-Origin"])
+        let google = support.appendingPathComponent("Google")
+        try FileManager.default.createDirectory(at: google, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: google.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: google.path)
+            try? FileManager.default.removeItem(at: support)
+        }
+
+        #expect(try HostManifests.install(hostPath: "/h", support: support).map(\.name) == ["Brave Origin"])
+        let own = support.appendingPathComponent("BraveSoftware/Brave-Origin/NativeMessagingHosts")
+        #expect(
+            FileManager.default.fileExists(
+                atPath: own.appendingPathComponent("io.github.fanckush.betterpasswords.companion.json").path))
+        #expect(HostManifests.connected(hostPath: "/h", support: support).map(\.name) == ["Brave Origin"])
+
+        HostManifests.uninstall(support: support)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: own.path).isEmpty)
+    }
+
     @Test func firefoxManifestsUseExtensionIDs() throws {
         let firefox = HostManifests.browsers.first { $0.kind == .firefox }!
         for manifest in HostManifests.manifests(for: firefox, hostPath: "/h") {
@@ -237,6 +347,13 @@ func makeBrowserFolder(_ path: String, in support: URL) throws {
 
     @Test func recognisesBrowsersByBundleIDOrName() {
         #expect(HostManifests.browser(bundleID: "com.ardia.browser", name: "Ardia")?.name == "Ardia")
+        #expect(HostManifests.browser(bundleID: "dev.stedding.Stedding", name: "Stedding")?.name == "Stedding")
+        #expect(HostManifests.browser(bundleID: "dk.kildahl.cra", name: "Cra")?.name == "Cra")
+        #expect(HostManifests.browser(bundleID: "com.citrolabs.ego.lite", name: "ego lite")?.name == "ego lite")
+        #expect(HostManifests.browser(bundleID: "com.openai.codex", name: "ChatGPT")?.name == "ChatGPT")
+        #expect(HostManifests.browser(bundleID: "com.phibrowser.Mac", name: "Phi")?.name == "Phi")
+        #expect(HostManifests.browser(bundleID: "ai.perplexity.comet", name: "Comet")?.name == "Comet")
+        #expect(HostManifests.browser(bundleID: "at.studio.AsideBrowser", name: "Aside")?.name == "Aside")
         #expect(HostManifests.browser(bundleID: "com.example.unknown", name: "Crest")?.name == "Crest")
         // a name alone doesn't stand in for a browser whose identifier is known
         #expect(HostManifests.browser(bundleID: "com.example.fake", name: "Google Chrome") == nil)

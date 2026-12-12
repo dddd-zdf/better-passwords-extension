@@ -1,20 +1,17 @@
 // The inline menu's frame on the page: a top-layer popover holding a closed shadow root with our
 // extension iframe. The page can see that the element exists, but can't see into the iframe
 // (cross-origin) or the shadow root (closed), and can't style it (inline !important styles).
+// It goes at the end of <html>, or inside the page's modal dialog or popover holding the field
+// (see top-layer.ts).
+//
+// MenuHost only draws the menu: where it goes, how tall it is, whether it's genuinely visible. What
+// it's for (its field, its nonce, what fills) is InlineMenu's (inline-menu.ts). One host per
+// document, in the top frame drawing menus for fields of frames inside the page as well (an iframe
+// can't draw past its own edges; see HostedMenus).
 
-import type { FieldKind } from "./fields.ts";
-import { isMenuGenuinelyVisible, VisibilityWatch } from "./visibility.ts";
-
-/** "generated": the field holds a password we generated and filled in (and saved, unless "-unsaved"). */
-export type MenuMode =
-  | "logins"
-  | "generate"
-  | "generated"
-  | "generated-unsaved"
-  | "email"
-  | "codes"
-  | "locked"
-  | "setup";
+import type { Scheme } from "./page-scheme.ts";
+import { onTopLayerChange, showInTopLayer, type TopLayerSpot } from "./top-layer.ts";
+import { isMenuGenuinelyVisible, TopLayerBelow, VisibilityWatch } from "./visibility.ts";
 
 const WIDTH = 300;
 const GAP = 4;
@@ -22,7 +19,7 @@ const MAX_HEIGHT = 320;
 /** How long the menu must have been visible, without a break, before it may fill anything. */
 const STEADY_MS = 300;
 
-const HOST_STYLE: Record<string, string> = {
+export const HOST_STYLE: Record<string, string> = {
   all: "initial",
   position: "fixed",
   inset: "auto",
@@ -40,7 +37,7 @@ const HOST_STYLE: Record<string, string> = {
   "box-shadow": "0 8px 28px light-dark(rgb(0 0 0 / 0.18), rgb(0 0 0 / 0.5)), 0 1px 4px rgb(0 0 0 / 0.12)",
 };
 
-function createFrame(src: string): HTMLIFrameElement {
+export function createFrame(src: string, scheme: Scheme): HTMLIFrameElement {
   const frame = document.createElement("iframe");
   frame.setAttribute("title", "Better Passwords");
   frame.setAttribute("allow", "");
@@ -49,7 +46,7 @@ function createFrame(src: string): HTMLIFrameElement {
     width: "100%",
     height: "100%",
     display: "block",
-    "color-scheme": "light dark",
+    "color-scheme": scheme,
   })) {
     frame.style.setProperty(key, value, "important");
   }
@@ -57,111 +54,117 @@ function createFrame(src: string): HTMLIFrameElement {
   return frame;
 }
 
+/** The box of the field a menu goes under, in the host's viewport. */
+export interface AnchorBox {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  /** Out of sight (scrolled out of its iframe): the menu hides until it's back. */
+  hidden?: boolean;
+}
+
+/** What a menu is drawn for. */
+export interface MenuAnchor {
+  /** Where its field is now; undefined once the field is gone, which closes the menu. */
+  box(): AnchorBox | undefined;
+  /** The page's modal dialog or popover around the field, which the menu goes into (see top-layer.ts). */
+  spot(): TopLayerSpot | undefined;
+}
+
+/** Hears what happens to one menu the host shows. */
+export interface MenuSession {
+  /** It moved above its field (then ↑ leads into it, not ↓), or back under it. */
+  placed(above: boolean): void;
+  /** The host closed it by itself: its field went, the dialog around it closed, or another menu took its place. */
+  closed(): void;
+}
+
 export class MenuHost {
   readonly #host: HTMLElement;
   readonly #shadow: ShadowRoot;
   #frame: HTMLIFrameElement | undefined;
-  #anchor: HTMLInputElement | undefined;
-  #nonce: string | undefined;
+  #anchor: MenuAnchor | undefined;
+  #session: MenuSession | undefined;
   #height = 48;
   /** Hidden until the menu page reports its size, so an empty frame never shows. */
-  #rendered = false;
+  #sized = false;
   /** Hidden while the menu has nothing to show (no login starts with what was typed). */
   #empty = false;
+  /** Hidden while its field is out of sight. */
+  #anchorHidden = false;
   /** Focus asked for while hidden: a hidden frame can't take it, so it's given once the menu shows. */
   #focusWhenShown = false;
   /** Whether the menu sits above its field. */
   #above = false;
-  /** What the menu page was last told of that (see onPlacement); it can't hear before it has loaded. */
-  #toldAbove: boolean | undefined;
-  readonly #watch = new VisibilityWatch(() => isMenuGenuinelyVisible(this.#host));
+  /** The page's top-layer elements below the menu (see TopLayerBelow). */
+  readonly #below = new TopLayerBelow();
+  /** Stops watching the page's modal dialog or popover the menu is in, if it's in one. */
+  #stopHolderWatch: (() => void) | undefined;
+  readonly #watch = new VisibilityWatch(
+    () => isMenuGenuinelyVisible(this.#host, window, this.ours(), this.#below),
+    undefined,
+    undefined,
+    // where it is, to the pixel: a menu that moves (one following a jumping field) waits again
+    () => {
+      const { left, top } = this.#host.getBoundingClientRect();
+      return `${Math.round(left)},${Math.round(top)}`;
+    },
+  );
   /** The pending frame of the loop that keeps the menu on its field (see #follow). */
   #followFrame: number | undefined;
   /** Where the field and viewport were when the menu was last placed. */
   #placedFor = "";
+  /** The page's scheme, which the menu's shadow follows too. */
+  #scheme: Scheme | undefined;
 
-  /** `onPlacement` tells the menu page when it moves above its field, or back under it. */
-  constructor(
-    private readonly menuUrl: string,
-    private readonly onPlacement: (above: boolean) => void = () => {},
-  ) {
+  /** `ours`: our other top-layer elements, which the visibility check doesn't take for the page's. */
+  constructor(private readonly ours: () => readonly Element[] = () => []) {
     this.#host = document.createElement("app-autofill-menu");
     this.#host.setAttribute("popover", "manual");
     this.#shadow = this.#host.attachShadow({ mode: "closed" });
     this.#applyStyle();
   }
 
-  get anchor(): HTMLInputElement | undefined {
-    return this.#nonce ? this.#anchor : undefined;
-  }
-
-  /** The open menu's nonce, which the menu page checks on messages sent straight to it. */
-  get nonce(): string | undefined {
-    return this.#nonce;
-  }
-
   get element(): HTMLElement {
     return this.#host;
   }
 
-  isCurrent(nonce: unknown): boolean {
-    return typeof nonce === "string" && nonce.length > 0 && nonce === this.#nonce;
-  }
-
   get isOpen(): boolean {
-    return this.#nonce !== undefined;
+    return this.#session !== undefined;
   }
 
-  /** Whether the menu sits above its field (then ↑ leads into it, not ↓). */
-  get isAbove(): boolean {
-    return this.#above;
+  /** Whether `session` is the menu shown now. */
+  shows(session: MenuSession): boolean {
+    return this.#session === session;
   }
 
-  /** Open and on screen: not waiting for its first size, nor hidden for having nothing to show. */
-  get isShowing(): boolean {
-    return this.isOpen && this.#rendered && !this.#empty;
+  /** On screen: sized, not hidden for having nothing to show, its field in sight. */
+  get #showing(): boolean {
+    return this.isOpen && this.#sized && !this.#empty && !this.#anchorHidden;
   }
 
   /**
-   * `nonce` comes from the background, which accepts requests from this menu only with it.
-   * `orGenerate`: with no saved logins, suggest a strong password instead (a field that may be a sign-up's).
-   * `weaker`: the password in "generated" modes is weaker than usual, held back by the site's rules.
-   * `logins`: an email field that may sign in lists the site's saved logins too.
+   * Shows the menu page at `src` under `anchor`'s field, in place of any menu shown before (whose
+   * session hears it closed). It stays hidden until its first size.
    */
-  open(
-    anchor: HTMLInputElement,
-    mode: MenuMode,
-    kind: FieldKind,
-    nonce: string,
-    {
-      orGenerate = false,
-      weaker = false,
-      logins = false,
-    }: { orGenerate?: boolean; weaker?: boolean; logins?: boolean } = {},
-  ): void {
+  open(src: string, scheme: Scheme, anchor: MenuAnchor, session: MenuSession): void {
+    const previous = this.#end();
     this.#anchor = anchor;
-    this.#nonce = nonce;
-    this.#height = 48;
-    this.#rendered = false;
-    this.#empty = false;
-    this.#focusWhenShown = false;
-    this.#above = false;
-    this.#toldAbove = undefined;
+    this.#session = session;
+    this.#scheme = scheme;
     // A new iframe every time: changing only the URL fragment of an existing one would not reload
     // the menu page, which would keep the previous menu's nonce and size.
-    // The nonce ties requests to this menu; a copy of menu.html framed by the page itself has none.
-    // "password": the menu is on a password field, e.g. the step after the username in a multi-step sign-in
-    const field = anchor.type === "password" ? "password" : "username";
-    const params = new URLSearchParams({ nonce: this.#nonce, mode, kind, field });
-    if (orGenerate) params.set("orGenerate", "1");
-    if (weaker) params.set("weaker", "1");
-    if (logins) params.set("logins", "1");
-    this.#frame = createFrame(`${this.menuUrl}#${params}`);
-    this.#shadow.replaceChildren(this.#frame);
-    if (!this.#host.isConnected) document.documentElement.append(this.#host);
+    this.#frame = createFrame(src, scheme);
+    // empty while it moves: a frame taken off the page and put back would load again
+    this.#shadow.replaceChildren();
     // re-entering the top layer puts us above anything the page opened before
-    if (this.#host.matches(":popover-open")) this.#host.hidePopover();
-    this.#host.showPopover();
+    const holder = showInTopLayer(this.#host, anchor.spot());
+    this.#below.record(document, [this.#host, ...this.ours()]);
+    // the dialog or popover holding the field closed: so does the menu (it's no longer drawn)
+    this.#stopHolderWatch = holder ? onTopLayerChange(holder, () => this.#lose(session)) : undefined;
+    this.#shadow.replaceChildren(this.#frame);
+    if (previous && previous !== session) previous.closed();
     this.position();
     this.#watch.start();
     this.#follow();
@@ -169,7 +172,8 @@ export class MenuHost {
 
   /**
    * Re-places the menu whenever its field moves without a scroll or resize: a dialog sliding or
-   * fading in, an error message pushing the form down, a step of the form animating away.
+   * fading in, an error message pushing the form down, a step of the form animating away, the
+   * iframe holding the field moving with the page.
    */
   #follow(): void {
     if (this.#followFrame !== undefined) cancelAnimationFrame(this.#followFrame);
@@ -184,10 +188,9 @@ export class MenuHost {
     this.#followFrame = requestAnimationFrame(tick);
   }
 
-  #placement(): string {
-    const rect = this.#anchor?.getBoundingClientRect();
-    return rect
-      ? `${rect.left},${rect.top},${rect.width},${rect.height},${window.innerWidth},${window.innerHeight}`
+  #placement(box = this.#anchor?.box()): string {
+    return box
+      ? `${box.left},${box.top},${box.width},${box.height},${box.hidden},${window.innerWidth},${window.innerHeight}`
       : "";
   }
 
@@ -199,66 +202,92 @@ export class MenuHost {
     return this.#watch.steadilyVisible(STEADY_MS);
   }
 
-  /** A height of 0 hides the menu, keeping it open so it can show again. */
+  /** The menu page's height. 0 hides the menu, keeping it open so it can show again. */
   resize(height: number): void {
-    this.#rendered = true;
+    if (!this.isOpen) return;
+    this.#sized = true;
     this.#empty = height === 0;
     if (!this.#empty) this.#height = Math.max(24, Math.min(MAX_HEIGHT, Math.ceil(height)));
     this.position();
-    if (this.#focusWhenShown && this.isShowing) this.focusMenu();
   }
 
   /** Places the menu under the field, or above it when there is no room below. */
   position(): void {
-    const anchor = this.#anchor;
-    if (!this.isOpen || !anchor) return;
-    if (!anchor.isConnected) {
-      this.close();
+    const session = this.#session;
+    if (!session) return;
+    const box = this.#anchor?.box();
+    if (!box) {
+      this.#lose(session);
       return;
     }
-    const rect = anchor.getBoundingClientRect();
-    this.#placedFor = this.#placement();
-    const width = Math.min(Math.max(rect.width, WIDTH), window.innerWidth - 2 * GAP);
-    const left = Math.min(Math.max(GAP, rect.left), window.innerWidth - width - GAP);
-    const below = rect.bottom + GAP;
-    const above = rect.top - GAP - this.#height;
+    this.#placedFor = this.#placement(box);
+    this.#anchorHidden = box.hidden ?? false;
+    const width = Math.min(Math.max(box.width, WIDTH), window.innerWidth - 2 * GAP);
+    const left = Math.min(Math.max(GAP, box.left), window.innerWidth - width - GAP);
+    const below = box.top + box.height + GAP;
+    const above = box.top - GAP - this.#height;
     const fitsAbove = above >= GAP;
     const isAbove = below + this.#height > window.innerHeight && fitsAbove;
     const top = isAbove ? above : below;
-    this.#above = isAbove;
-    // once rendered, the page is listening
-    if (this.#rendered && isAbove !== (this.#toldAbove ?? false)) {
-      this.#toldAbove = isAbove;
-      this.onPlacement(isAbove);
-    }
     this.#applyStyle({
       left: `${left}px`,
       top: `${top}px`,
       width: `${width}px`,
       height: `${this.#height}px`,
-      visibility: this.isShowing ? "visible" : "hidden",
+      visibility: this.#showing ? "visible" : "hidden",
     });
+    if (isAbove !== this.#above) {
+      this.#above = isAbove;
+      session.placed(isAbove);
+    }
+    if (this.#focusWhenShown && this.#showing) this.focus();
   }
 
-  focusMenu(): void {
-    this.#focusWhenShown = !this.isShowing;
+  /** Moves focus into the menu, now or once it shows. */
+  focus(): void {
+    this.#focusWhenShown = !this.#showing;
     if (!this.#focusWhenShown) this.#frame?.focus();
   }
 
-  close(): void {
+  /** Closes the menu `session` is for, if it's still the one shown (the session isn't told). */
+  close(session: MenuSession): void {
+    if (this.#session === session) this.#end();
+  }
+
+  /** Closes `session`'s menu by itself, and tells the session. */
+  #lose(session: MenuSession): void {
+    if (this.#session !== session) return;
+    this.#end();
+    session.closed();
+  }
+
+  /** Takes the menu off the page; returns the session it was for. */
+  #end(): MenuSession | undefined {
+    const session = this.#session;
     this.#watch.stop();
+    this.#below.clear();
+    this.#stopHolderWatch?.();
+    this.#stopHolderWatch = undefined;
     if (this.#followFrame !== undefined) cancelAnimationFrame(this.#followFrame);
     this.#followFrame = undefined;
-    this.#nonce = undefined;
+    this.#session = undefined;
     this.#anchor = undefined;
+    this.#height = 48;
+    this.#sized = false;
+    this.#empty = false;
+    this.#anchorHidden = false;
+    this.#focusWhenShown = false;
+    this.#above = false;
     if (this.#host.matches(":popover-open")) this.#host.hidePopover();
     this.#frame = undefined;
     this.#shadow.replaceChildren();
     this.#host.remove();
+    return session;
   }
 
   #applyStyle(extra: Record<string, string> = {}): void {
-    for (const [key, value] of Object.entries({ ...HOST_STYLE, ...extra })) {
+    const scheme = this.#scheme ? { "color-scheme": this.#scheme } : {};
+    for (const [key, value] of Object.entries({ ...HOST_STYLE, ...scheme, ...extra })) {
       this.#host.style.setProperty(key, value, "important");
     }
   }

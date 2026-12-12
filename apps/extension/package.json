@@ -17,12 +17,22 @@
     "lint:firefox": "web-ext lint --source-dir .output/firefox-mv2 --warnings-as-errors"
   },
   "dependencies": {
-    "@app/protocol": "workspace:*"
+    "@app/bitwarden": "workspace:*",
+    "@app/otp": "workspace:*",
+    "@app/protocol": "workspace:*",
+    "@app/strongbox": "workspace:*",
+    "@app/webauthn": "workspace:*",
+    "hash-wasm": "^4.13.0",
+    "tldts": "^7.5.5"
   },
   "devDependencies": {
+    "@app/fake-bitwarden": "workspace:*",
     "@app/fake-helper": "workspace:*",
+    "@app/fake-strongbox": "workspace:*",
     "@playwright/test": "^1.64.0",
+    "@simplewebauthn/server": "^14.2.0",
     "happy-dom": "^21.0.1",
+    "vite": "^8.3.4",
     "web-ext": "^10.7.0",
     "wxt": "^0.21.4"
   }

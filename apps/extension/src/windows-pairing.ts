@@ -1,4 +1,6 @@
-import type { SessionChallenge } from "./session/session.ts";
+import type { Session, SessionChallenge } from "./accounts/apple/session.ts";
+import { WINDOWS_PAIRING_FORK } from "./config.ts";
+import { platform } from "./platform.ts";
 
 /** The small native host that reads the code from the iCloud for Windows pairing window. */
 export const WINDOWS_PAIRING_HOST = "io.github.fanckush.betterpasswords.windows_pairing";
@@ -114,4 +116,62 @@ export class WindowsPairing {
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+const manualLockKey = "windowsPairingManuallyLocked";
+
+/** One attempt per Apple connection. An explicit Lock survives worker restarts. */
+export class AutomaticPairing {
+  readonly enabled =
+    WINDOWS_PAIRING_FORK && !import.meta.env.FIREFOX
+      ? platform().then((os) => os === "windows")
+      : Promise.resolve(false);
+  #paused = false;
+  #restored = this.enabled.then(async (enabled) => {
+    if (enabled) this.#paused = (await browser.storage.session.get(manualLockKey))[manualLockKey] === true;
+  });
+  #attempts = new WeakMap<object, Promise<void>>();
+  error: string | undefined;
+
+  async pause() {
+    if (!(await this.enabled)) return;
+    await this.#restored.catch(() => {});
+    this.#paused = true;
+    await browser.storage.session.set({ [manualLockKey]: true }).catch(() => {});
+  }
+
+  async resume() {
+    await this.#restored;
+    if (!this.#paused) return false;
+    await browser.storage.session.remove(manualLockKey);
+    this.#paused = false;
+    return true;
+  }
+
+  async attempt(session: Session, client: Awaited<ReturnType<Session["connect"]>>) {
+    if (!(await this.enabled)) return;
+    await this.#restored;
+    if (this.#paused || client.state === "unlocked" || client.state === "closed") return;
+    const revision = session.pairingRevision;
+    if ((await browser.idle.queryState(60)) === "locked" || this.#paused) return;
+    const existing = this.#attempts.get(client);
+    if (existing) return existing;
+    if (session.isUnlocked || session.pairingRevision !== revision || client.hasLiveChallenge) return;
+    this.error = undefined;
+    const attempt = new WindowsPairing()
+      .unlock(
+        () => session.requestNewCode(revision),
+        (code, challenge) => session.verifyCode(code, challenge),
+      )
+      .catch((error: unknown) => {
+        if (!this.#paused && !session.isUnlocked && (error as { code?: string })?.code !== "superseded") {
+          this.error =
+            error instanceof WindowsPairingError
+              ? error.message
+              : "Automatic pairing couldn't read the code. Enter it manually.";
+        }
+      });
+    this.#attempts.set(client, attempt);
+    await attempt;
+  }
 }

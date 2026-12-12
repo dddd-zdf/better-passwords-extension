@@ -1,12 +1,18 @@
 # Architecture
 
-Better Passwords is a browser extension that reads logins from Apple Passwords (iCloud Keychain) on macOS and Windows. It doesn't store passwords and doesn't run a server: every request goes to Apple's own helper program, which ships with macOS 14 and later, and with iCloud for Windows.
+Better Passwords is a browser extension that fills and saves logins from the password managers the user adds to it:
+- **Apple Passwords** (iCloud Keychain) on macOS and Windows. It stores no passwords: every request goes to Apple's own helper program, which ships with macOS 14 and later, and with iCloud for Windows.
+- **Bitwarden** (bitwarden.com, bitwarden.eu or a self-hosted server). Bitwarden has nothing on the computer to ask, so the extension is a Bitwarden client: it signs in, keeps the encrypted vault, and decrypts it in memory while unlocked. See [bitwarden.md](bitwarden.md).
+
+It runs no server of its own.
 
 ```
 popup · inline menu (our extension pages)      autofill content script (on login pages)
    │ runtime messages                              │ one read-only question: "show a menu here?"
    ▼                                               ▼
-background worker ─── Session: one connection, kept open for the whole browser session
+background worker ─── Accounts: every connected password manager
+   │                       ├─ AppleAccount ─── Session: one connection, kept open all browser session
+   │                       └─ BitwardenAccount (one per Bitwarden account) ─── fetch ──▶ Bitwarden's server
    │ runtime.connectNative(host)
    ▼
 Apple's PasswordManagerBrowserExtensionHelper   ← launched by the browser itself
@@ -21,11 +27,53 @@ Apple Passwords / iCloud Keychain
 |---|---|
 | `packages/protocol` | Client for the helper's protocol: SRP-6a pairing, the AES-GCM channel, login and password queries. Pure TypeScript with no browser APIs, so it is unit-tested directly. |
 | `packages/fake-helper` | A test double of Apple's helper. Used in-process by unit tests and as a real native-messaging host by the e2e tests. |
+| `packages/bitwarden` | Bitwarden client: the KDFs (PBKDF2, Argon2id through `hash-wasm`), EncStrings, sign-in with its code steps, sync, saving, and Bitwarden's URI matching. Pure TypeScript with `fetch` passed in. |
+| `packages/fake-bitwarden` | An in-memory Bitwarden server, for unit tests and (through Playwright's routing) e2e tests. |
+| `packages/otp` | Verification codes (TOTP, `otpauth://`, Steam), shared by Bitwarden and the fake helper. |
+| `packages/webauthn` | The WebAuthn protocol for passkeys: client data, authenticator data, attestation (CBOR), COSE keys, signatures, rpId rules. No browser or provider code. See [passkeys](passkeys.md). |
 | `apps/extension` | The WXT extension: background worker, popup, the page-fill function, and the browser packages. |
 | `apps/companion` | The optional Touch ID companion app (Swift). See [companion.md](companion.md). |
 | `apps/companion-windows` | The Windows pairing fork's on-demand pairing-code reader. |
 | `scripts/setup-mac.sh` | One-time browser setup on macOS (see below). |
 | `scripts/setup-windows.ps1` | The same setup on Windows (see [Windows](#windows)). |
+
+## Accounts
+
+The extension doesn't talk to Apple Passwords directly: it talks to *accounts* (`src/accounts/`). An account is one connected password manager, an instance of a provider: Apple Passwords (`src/accounts/apple/`, at most one) and Bitwarden (`src/accounts/bitwarden/`, one per Bitwarden account). Nothing outside an adapter knows which provider an account is, so another provider can be added without touching the rest.
+
+- `src/accounts/types.ts` is what an account is: a core, plus one part for each kind of item it holds.
+  - **The core** is what every password manager has: its status in provider-neutral words (`needs-setup`, `unavailable`, `offline`, `locked`, `unlocking`, `unlocked`), how it unlocks (`pairing-code` for Apple, `password` for Bitwarden; the screen to show depends on this), connecting and locking, and opening its app (`openApp`, for those that have one).
+  - **The parts** are `logins` (every account; with `saving` for accounts that save), `oneTimeCodes`, `cards` and `passkeys`. Only accounts whose provider has a kind of item have its part: Apple Passwords and Bitwarden both have codes, only Bitwarden has cards and passkeys ([passkeys](passkeys.md)). An account without a part doesn't offer it and is never asked for it. There are no flags to keep in step with the parts: pages get a summary worked out from them (`capabilitiesOf`).
+  - Each adapter maps its provider's quirks onto that. For Apple, that covers the helper's states, the stand-in tab its lookups use, and the companion app entering the code.
+  - **A new kind of item** (a note, an identity) is a new optional part there, a merged read in the registry, and the pages that offer it. Providers add the part when they have the kind; nothing else changes for the ones that don't.
+- `src/accounts/registry.ts` (`Accounts`) holds the accounts. The accounts are kept in the user's order (`order`). Reads go to every unlocked account that has that part and are merged in that order. Each login, code or card carries a `ref` naming its account and its id there, so filling it goes back to that account. Where a save goes is decided in one place, for every kind of item (`src/saving/plan.ts`, described in [saving](saving.md)): an item saved somewhere is updated there, a new one goes to the kind's default account ("Save new logins to", "Save new cards to"), and never anywhere the user didn't see named. `src/accounts/save-to.ts` is the same default for pages to show. Per-account settings (`lockOnScreenLock`, `touchId`) are kept under `accounts` in local storage. Older versions kept them in `settings`, and they're moved over once.
+- Pages get `Status.accounts` and show whatever unlock screen each account's `unlock.kind` calls for. With one account, they show no account names; with more, each login carries a small badge of its provider.
+- The accounts themselves are a list in local storage (provider and id), managed from the setup page (`entrypoints/setup/`): add one from the provider picker (it goes after the accounts in use), put them in order by dragging a row's handle or with the arrow keys on it, pick the one new logins go to, sign in again, or remove one, which forgets everything kept for it. Existing installs start with Apple Passwords, as before.
+- An account that signs in with a password says where that login is saved (`signInSite`; Bitwarden: its web vault), so our own sign-in and unlock forms offer what the user's other accounts keep for it, its two-step code too. The whole set of cases is in [sign-in fill](sign-in-fill.md).
+- `apps/extension/test/support/memory-account.ts` is a second kind of account (password unlock, real item ids), used only by unit tests to keep the registry honest.
+
+Email aliases are separate from accounts (`src/aliases/`): they work with any password manager. Hide My Email is the one `AliasProvider` so far (`src/aliases/icloud/`).
+
+## Saving to accounts that don't ask
+
+macOS asks before Apple's helper saves anything, so for an unlocked Apple account the extension just hands the login over. Bitwarden saves whatever it's sent, so for Bitwarden the extension asks first, with a card in the page (`entrypoints/save/`, framed by the content script like the menu, with its own nonce). The card also asks when the account a save goes to is locked (Apple included: macOS can't ask until it's unlocked), offering to unlock it, or to save to another account the user picks. Which one happens depends on the account's `logins.saving.asksFirst` and state, not its provider (`offerSave` in `src/saving/offer-save.ts`). The whole set of cases is in [saving](saving.md).
+
+## Payment cards
+
+Cards belong to no site, so any page's payment form may take one. `src/autofill/card-fields.ts` finds a card form's fields: marked with `autocomplete` (`cc-number`, `cc-exp`, `cc-csc`…), or named and labelled for a card part. A field counts only when its form (or the box around it, outside forms) also asks for a card number, so a "Name" or "Month" field elsewhere is never taken for a card's. Fields that are a card's are checked before any other kind, as a security code is sometimes a password field. The menu offers:
+- the cards of the unlocked accounts that keep them, each with its name, network, last four digits and expiry (never the number or code), when there's at least one
+- unlocking, when none of those is unlocked and a locked one has cards saved: Bitwarden can tell from the encrypted vault, whose item types aren't encrypted (`Cards.anySaved`)
+- nothing otherwise, as with codes: most people pay with cards they never saved
+
+Choosing a card is checked like a code: the menu must be genuinely visible, then the card is read and filled by the content script into the visible fields of that form only (`fillCard` in `src/fill.ts`). The expiry is written the way the field shows it (`MM / YY`, `MM/YYYY`, separate month and year inputs or selects), and a field that throws a set value away gets it typed. Nothing is submitted. The "Payment cards" switch in the popup shows only once an account keeps cards.
+
+A card typed into a payment form is offered for saving like a sent login (`src/autofill/sent-card.ts`): it's read as the form is sent (submit, Enter, or a click on a button, outside forms in the box with the card number), only if the number passes the Luhn check, and kept in the background's memory until the page moves on (the number field goes away, or the tab loads a new page). Then, if an account keeps cards (`Cards.saving`), it's offered like a login (see [saving](saving.md)): "Save Card to Bitwarden?" for a new one, "Update Card" for a saved one (same number) whose expiry, holder or code changed; nothing for a card saved as is, such as one just filled. The prompt gets the card's title and last four digits only. "Never for This Site" is kept apart for cards (`neverSaveCardSites`), so a shop whose checkout the user never saves from still gets its login saved. The "Payment cards" switch turns saving off too.
+
+Payment fields inside a payment provider's own iframe (Stripe, Adyen, Braintree…) aren't filled or saved yet: those frames are another site's, where the content script doesn't run.
+
+## Unlocking Bitwarden
+
+A Bitwarden account unlocks with its master password, typed in the popup (or in a small window of its own where the popup can't open, as on Firefox from the menu). The inline menu never takes it, since it lives inside a web page: its unlock row opens the popup. Once unlocked, the vault key is kept in `storage.session`, so a restarted background worker stays unlocked, and the account locks after its idle time, on Lock, or when the browser quits. The vault syncs on unlock and, when it's been a minute, the next time it's used. See the [threat model](threat-model.md#bitwarden).
 
 ## One identity, separate browser packages
 
@@ -41,13 +89,15 @@ The helper's code signature has *parent launch constraints*: macOS kills it unle
 
 ## First run
 
-Until the bridge is registered, connecting fails with the browser's "host not found", and the extension treats that as "not set up yet", not as an error. A fresh install that can't reach the helper opens `setup.html`; password fields offer "Set Up Better Passwords", which opens the same page; and the popup shows the same flow (`src/ui/setup.ts`). It offers the companion app or the setup command, retries the connection every 1.5 seconds while on screen, and says when it worked. That is said once, even if the popup closed while the user ran the command: the background remembers that setup was pending until the user sees it or unlocks. On Windows it offers the PowerShell command instead (there's no companion app). On anything else, it only says that a Mac or a PC is needed.
+A fresh install that can't reach Apple's helper yet opens `setup.html`, which asks which password manager the user has. Bitwarden's setup is its sign-in. Apple's is below.
+
+Until the bridge is registered, connecting fails with the browser's "host not found", and the extension treats that as "not set up yet", not as an error. A fresh install that can't reach the helper opens `setup.html`; password fields offer "Set Up Better Passwords", which opens the same page; and the popup shows the same flow (`src/ui/setup.ts`). It offers the companion app or the setup command, retries the connection every 1.5 seconds while on screen, and says when it worked. That is said once, even if the popup closed while the user ran the command: the background remembers that setup was pending until the user sees it or unlocks. Once connected, unlocking waits for a button, since it brings up macOS's code window. On the setup page, Touch ID through the companion app unlocks right there; the code itself is typed in the popup, because macOS's window opens centred on the screen and always on top, so it would cover a box in the page. That popup is opened for just the code box and closes once the code is right (the `only` popup intent, used once: opened again, the popup is its usual self), and the setup page carries on. On Windows it offers the PowerShell command instead (there's no companion app). On anything else, it only says that a Mac or a PC is needed.
 
 ## Windows
 
 iCloud for Windows (a Microsoft Store package) ships the same helper as `iCloudPasswordsExtensionHelper.exe`, and registers it as `com.apple.passwordmanager` for Apple's own extension IDs only. `scripts/setup-windows.ps1` writes our manifests to `%LOCALAPPDATA%\Better Passwords\` and registers them under `HKCU\Software\<browser>\NativeMessagingHosts`, pointing at the package's app execution alias (`%LOCALAPPDATA%\Microsoft\WindowsApps\iCloudPasswordsExtensionHelper.exe`). The package's own folder is renamed with each iCloud update; the alias isn't. Firefox refuses to start a host whose path is a link, which the alias is, so Firefox's manifest points at a one-line `.bat` next to it that starts the alias through `cmd.exe` (as Chromium does for every host).
 
-Windows has no launch constraints, so no browser is blocked. A helper that quits as it starts means iCloud for Windows was removed or its alias turned off, and the setup flow says that instead. Apple's Windows helper never asks for Windows Hello before giving out a password or a code, so on Windows the session ends when the PC locks unless the user turns that off (`defaultSettings` in `src/messages.ts`). What's different in the helper's protocol is in [protocol.md](protocol.md#windows).
+Windows has no launch constraints, so no browser is blocked. A helper that quits as it starts means iCloud for Windows was removed or its alias turned off, and the setup flow says that instead. The companion app is Mac only: off a Mac, it's never asked or offered (`unavailable` in `src/companion.ts`). Apple's Windows helper never asks for Windows Hello before giving out a password or a code, so on Windows the session ends when the PC locks unless the user turns that off (`appleDefaultSettings` in `src/accounts/apple/account.ts`), and the code screens don't say "Confirm with Touch ID". What's different in the helper's protocol is in [protocol.md](protocol.md#windows).
 
 The [Windows pairing fork](../README.md#chrome-with-automatic-pairing) uses a separate Chrome extension ID and registers two local hosts. The bridge still launches Apple's helper directly. When the background connects to an unpaired helper, it opens a short-lived port to the Windows reader, arms it, and requests a fresh pairing challenge. The reader returns six digits from a single new Apple dialog for the same browser and extension, then exits. The background uses the digits in the existing SRP exchange. It attempts this once per connection. Manual entry is available when the reader is missing or the code cannot be read.
 
@@ -69,22 +119,90 @@ To show the menu, the content script opens a top-layer popover holding a closed 
 - the web page can't read the usernames in it
 - the web page can't listen to keys typed into it, which includes the pairing code, typed inline when locked
 
+The popover goes at the end of `<html>`, except when the field is inside something the page itself put in the top layer: a modal `<dialog>` or an open popover. Then it goes inside that element (`apps/extension/src/autofill/top-layer.ts`). A modal dialog makes everything outside it inert, so a menu outside it would draw on top but let clicks through to the dialog (#40). A page's `popover="auto"` closes on any click outside it, which would close a sign-in dropdown. Inside, the menu still shows above the page's element, unaffected by its opacity, filters or transforms. It closes when that element does, and Escape closes the menu alone, not the dialog around it. Field icons and the save card are placed the same way. The save card has no field, so it goes into the page's open modal dialog, if there is one, and moves when that changes. Ours always stays in the document's own tree, never inside a page's shadow root, where events and hit-tests would see the page's element instead. For a web component's dialog, ours goes into the page's element that is slotted into it.
+
 Every menu gets a random nonce, issued by the background with its answer to the content script, and passed in the menu's URL fragment. The fragment is invisible to the page, because the shadow root is closed. The menu sends its nonce with every request, and the background answers `menu.html` only with a nonce it issued to that tab, so a copy of `menu.html` framed by the page can't ask anything. (Chromium also serves `menu.html` only at a per-session address.) When the user picks a login, the menu asks the background, which fetches the password and relays it to the content script with the nonce. The content script then:
 1. refuses nonces that aren't its current menu's,
 2. refuses unless the menu has been genuinely visible for the last 300 ms (see the [threat model](threat-model.md)),
 3. fills around the field the menu was opened on, within that field's form.
 
-The content script runs in the top frame only. Logins inside cross-origin iframes are a later step.
+The content script runs in the page, in iframes of the page's own origin with only that origin around them, and in HTTPS iframes on another host of the page's site right inside the page (Schwab's sign-in on `sws-gateway-nr.schwab.com` inside `www.schwab.com`, Apple's on `idmsa.apple.com` inside `appstoreconnect.apple.com`). Such a frame can't read the page's address, so the background checks the site: the same registrable domain by the public suffix list, private part included, so two `github.io` sites stay apart (`isSameSiteFrame` in `apps/extension/src/same-site-frame.ts`). Once that frame asks for the menu, the tab is filled and saved for the frame's host until a field of the page's own origin asks. Logins in iframes of other sites are never filled, except from the popup into the window of a service that connects banks, such as Plaid ([bank-connections.md](bank-connections.md)).
+
+### Menus for fields in iframes
+
+A popover can't draw past its iframe's edges, so a frame's own menu would be cut off by any frame shorter than the menu (Schwab's sign-in frame is 65px tall, #47). So the page draws the menus of the frames inside it, over the iframe, and each frame keeps everything else:
+
+- **The frame** (`InlineMenu` in `apps/extension/src/autofill/inline-menu.ts`) owns the menu: its field, its nonce (issued to that frame), what the menu page is told, and the fill. It tells the page where its field is, in its own viewport, whenever that changes.
+- **The page** (`HostedMenus` in `apps/extension/src/autofill/hosted-menus.ts`) only draws it, with the same `MenuHost` as for its own fields: it adds the iframe's position (each iframe's, for frames nested in frames of the page's origin), places the menu, follows the iframe as the page scrolls or moves it, and runs the visibility checks. The frame asks it whether the menu is trustworthy before it fills.
+- **Which iframe:** the frame posts a random token to the page, and the page finds the iframe whose window posted it (a trusted message event's source can't be forged). The same token comes through the background with what to draw, which the background passes on only for a nonce it issued to that frame. Only the token goes through `postMessage`, never the nonce.
+- **Focus and closing:** a click or focus elsewhere on the page closes it; focus leaving the frame closes it unless it went into the menu. From the menu, focus goes back to the iframe first and then to the field, as a frame can't take focus from another one without the user's click.
+- **Without the page:** if the page doesn't answer (its content script isn't there yet), the frame draws the menu itself, as before.
+
+`MenuHost` (`apps/extension/src/autofill/menu-host.ts`) draws; it knows a box to go under, not fields or nonces.
+
+## The browser's own lists (Chromium)
+
+Chromium shows two lists of its own on top of our menu: passkeys on a login field whose `autocomplete` has the `webauthn` token, and saved addresses on an email field (their emails, Brave's "New Email Alias"). `browser-lists.content.ts` hides both from the start of the page, and keeps the page's value to put it back (`apps/extension/src/autofill/browser-lists.ts`). Our own field detection reads the page's value (`pageAutocomplete`).
+- **Passkeys** setting (on by default): the `webauthn` token comes out. The site's own passkey request is untouched.
+- **Addresses** setting (on by default): `autocomplete` becomes `off` on fields of type `email` or with an `email` token. That works only if the field has it when the browser first reads the form, which is why it starts with the page. No permission needed.
+
+The browser opens its list only for a real click in the field, which no script can make. So we put the page's value back at the right moment, on the capture `mousedown` of a click in the field, before the browser looks at it (a `click` handler is too late: the browser decided at mousedown and focus):
+- a click on the icon at the field's end (the passkey icon, else the address icon) opens the browser's list with that click, and closes our menu
+- "Use a Passkey" in our menu (for keyboards and screen readers) gives the browser the next click in the field
+- after the browser's turn, a click on the field's text is ours again: our value is back before the browser sees it
+
+Leaving the field hides the lists again. We can't tell whether the user has a passkey for the site, or saved addresses: the browser doesn't say.
+
+The address list goes back only one way. Once the browser has seen the field as an email field (after the icon's click), `off` no longer hides its addresses there, only its email history, until the page loads again. From then on, both lists show on that field. Checked by hand in Chrome for Testing 156 and Brave 1.100; Playwright can't see the browser's lists, so `e2e/address-autofill.spec.ts` checks the attribute.
+
+Neither applies in a frame we don't run in, like Apple's sign-in on `idmsa.apple.com` inside `www.icloud.com` (another site): there the browser's lists show as usual.
+
+## Icons in fields
+
+An icon of ours at the end of a field is a `FieldIcon` (`apps/extension/src/autofill/field-icon.ts`), placed by the pure `fieldIconLayout` (`field-icon-layout.ts`). Both are generic: the content script decides which field gets an icon and what a click on it does. The passkey and address icons (one per field) and minimal mode's icon use it.
+- **Clicks pass through** (unless it `takesClicks`, see Minimal mode). The icon has `pointer-events: none`, so a click on it is the user's click on the field. The content script's capture `mousedown` asks `hits()` and acts before the browser handles the click. The page has nothing of ours to click, cover or fake clicks on.
+- **Layout follows the field:** size from its font and height (14–20 px), inside its border and padding, clear of rounded corners, centred vertically, at the left end in a right-to-left field, in the field's text colour, faded. One icon per field so far: a second one would need an offset in `fieldIconLayout`. The layout cases are unit tested in `field-icon-layout.test.ts`, and measured on real fields in `e2e/passkey-list.spec.ts` with `e2e/pages/passkey-fields.html`.
+- **The field's frame, not just the input.** Many sites draw a field as a box around a bare, thin input (a floating label above the text, the site's own × or eye over the end). `field-frame.ts` is the one place that guesses at that: `fieldParts(input)` returns the element that draws the field (`frame`) and the page's controls inside it. The icon is laid out on the frame, then moved past those controls (`shiftPast`, pure), and the menu opens under the frame. Everything else only gets rectangles. When unsure, or on any error, `fieldParts` answers with the input itself and no controls, which is the placement from before frames; `FIELD_FRAMES = false` turns it all off the same way. A frame must draw a box (border, shadow or background), wrap the input tightly (at most 1.25× its width, 40 px taller, 96 px in all), and have its vertical middle on the input. The rules are unit tested in `field-frame.test.ts`; `e2e/pages/field-frames.html` measures them on Miles & More- and Airbnb-like fields. The ideas follow Proton Pass's `findInputBoundingElement` and `computeIconShift` (GPL-3.0); no code is taken from it.
+- **Hidden where a click wouldn't reach the field:** off screen, too small, a control of the page's it can't get past, or something else of the page's on top at the icon's spot. An icon whose clicks pass through needs the input itself on top there. One that takes its clicks may sit over the field's own parts (its label, its frame's padding). If the frame's spot doesn't work, the icon tries the input's own box before hiding.
+- **The menu's visibility check must know about it.** The icon is in the top layer, which the check reads as the page covering the menu, so `MenuHost` takes our own top-layer elements (`ours`) to ignore. Pass any new icon's element there too.
+
+## Minimal mode
+
+An opt-in setting (`minimalMode`, off by default) for people who don't want a menu on every field. It's a mode rather than one more switch: the setup page asks for it once the first password manager is ready (two cards, each playing a small demo, automatic recommended), and the popup's Suggestions section opens with a switch between the two (`apps/extension/src/ui/modes.ts`). The menu never opens by itself then. Every field that would get one shows the extension's icon (the toolbar's) at its end instead, and a click on it (or ↓ in the field) opens the menu. Another click on the icon closes it. The icons are `MenuIcons` (`apps/extension/src/autofill/menu-icons.ts`).
+- **Same answer, asked up front.** The content script asks the background which of the page's fields would get a menu (`menu-icons`, the same check as `autofill-status` without issuing nonces), again whenever the page's fields change, and again when the settings change. Settings changes apply to open pages right away.
+- **The icon takes its own clicks.** Unlike the passkey icon, its element has `pointer-events: auto`, and the content script's capture `mousedown` takes trusted presses on it and focuses the field by script. The click never reaches the field, so the page doesn't hear of it and the browser shows no passkey list for it.
+- **A click in the field is the browser's.** The browser's passkey and address lists aren't hidden in minimal mode (`browser-lists.content.ts`), so the passkey and address icons and "Use a Passkey" don't appear. A click in a passkey field closes our menu, since the browser's list shows there.
+- **A click on the icon closes the browser's list.** The icon's press keeps focus in the field, so a browser list opened by an earlier click in the field (passkeys, saved passwords) would stay open over our menu. When the field was clicked since it got focus, the icon takes focus off the field and gives it straight back, which closes the list; focus by script doesn't reopen it (`browser-dropdown.ts`). Only then, since the page sees that blur and focus.
+- **Cheap to keep around.** Icons show only for fields in view (an `IntersectionObserver`). They follow their fields every frame only for a second after something changes (scroll, resize, page changes, animations, input), and otherwise check once a second.
 
 ## Filling (popup)
 
 1. The popup asks the background for the active tab's logins.
-2. The background reads the tab URL itself (granted by `activeTab` when the user opens the popup) and refuses anything that is not `https:` (or `http://localhost`).
+2. The background reads the tab URL itself (granted by `activeTab` when the user opens the popup) and refuses anything that is not `https:` (or `http://localhost`, or a local http host the user allowed: see [local-http.md](local-http.md)).
 3. On click, the background first injects `fillCredentials` without the password. On a username-only step of a multi-step sign-in, that fills the username and nothing else: no password is read, so no Touch ID. The background remembers the choice for that site (only the username, for 10 minutes, until it's used, or until locking): the sign-in's next step in that tab lists that login alone, the others a click away, and a password reset on that site saves for it (see below).
 4. On a form with a password field, the background fetches the password from the helper (macOS may ask for Touch ID here) and injects `fillCredentials` again with it, with the expected origin. If the page navigated elsewhere in the meantime, nothing is filled.
 5. The fill function skips hidden and zero-size fields, and fills the username field from the password field's own form.
 
 The inline menu fills the same way, through the content script.
+
+## Pages in other languages
+
+Which kind of field a field is (`src/autofill/fields.ts`, `card-fields.ts`) is read from the page's markup first, which says the same in every language: `autocomplete`, input types and modes, how many password fields a form has, a code split into one box per digit, where a forgotten-password link goes. Words only decide what markup leaves unsaid, like a sign-in button's label or a code field's placeholder.
+
+Those words are in `src/autofill/lexicon/`, one file per language, each filling in what it knows of `Lexicon` (sign-up, sign-in, username, verification code, card number…). Every language is matched on every page: pages often don't say their language, or say it wrong, and mix them (English names and ids, translated labels). Page text and entries are folded the same way before matching: lowercase, no accents on Latin letters, no Arabic vowel marks or Hebrew points, Arabic and Persian letter variants as one, full-width and half-width forms unified. Words that mean two things are settled in one place. German's and Dutch's word for signing in also signs up ("Kostenlos anmelden"), so sign-in words inside sign-up wording don't count. A Chinese captcha ("图形验证码") is no verification code. `test/languages.test.ts` runs the same pages in each language.
+
+These are words read on pages, not the extension's own copy, and they never go in `_locales`: the extension's language follows the browser's, while a page's can be any.
+
+## The extension's own words
+
+Everything the extension says (its pages, the inline menu, errors, the store title and summary) is a message in `public/_locales/<language>/messages.json`, read with the browser's i18n API (`src/i18n.ts`). That API works in the worker, the pages, content scripts and the framed menu alike, synchronously, so nothing is loaded at run time. The language is the browser's; there's no picker. English is the default and has every message, and a message missing from another language falls back to it.
+
+- `t("key", { name: value })` fills placeholders by name. The browser fills them by position, so a placeholder's `content` is its place in alphabetical order (`$1` for the first name), whatever the order in the text, and translations can move them.
+- `tn("key", count)` is for counted messages, kept as plural forms (`key_one`, `key_other`, and `key_few`, `key_many`… where a language has them) and picked with `Intl.PluralRules` in the messages' own language (the `locale` message).
+- `tNodes` is for a sentence with a link in it: the link goes where its placeholder is.
+- Sentences are whole messages, never put together from pieces, and names (Mac or PC, an account, a site) are placeholders.
+
+Errors from packages say what they say in English; the extension passes Bitwarden's a translation (`setWords`, `src/accounts/bitwarden/words.ts`), and Apple's helper's few the user sees (a mistyped code) are put in words in `src/accounts/apple/session.ts`. A problem report stays in English, for the developer. `test/i18n.test.ts` checks every language's messages against English, that every message is used, and the store's length limits.
 
 ## New passwords (sign-up and change-password forms)
 
@@ -106,4 +224,4 @@ Below Hide My Email, email fields list the emails on the user's own contact card
 
 Email fields get a menu that offers Hide My Email: a sign-up's, and any other that isn't part of a sign-in (a newsletter, a contact form). A lone field named for the account (`name="username"`, a forgot-password form) or in a form that signs in gets saved logins instead. Until the user turns it on, it's a hint with a ✕ that dismisses it for good (the popup can still turn it on). Once on, the menu shows the address made for this site before, or creates one: "Hide My Email…" proposes a random address ("Try Another" for a new one), and choosing it reserves it with the site as its label, then fills it in.
 
-Apple's helper has no Hide My Email, so this uses icloud.com's web service with the browser's icloud.com sign-in (`src/icloud/hide-my-email.ts`, background only). That service accepts only icloud.com's Origin. While the feature is on, a session rule sets Origin and Referer on requests to iCloud that our extension starts outside any tab, which means our background's own. Turning the feature off removes the rule. See the [threat model](threat-model.md).
+Apple's helper has no Hide My Email, so this uses icloud.com's web service with the browser's icloud.com sign-in (`src/aliases/icloud/`, background only). That service accepts only icloud.com's Origin. While the feature is on, a session rule sets Origin and Referer on requests to iCloud that our extension starts outside any tab, which means our background's own. Turning the feature off removes the rule. See the [threat model](threat-model.md).

@@ -1,0 +1,260 @@
+import AppKit
+import CompanionCore
+import ServiceManagement
+import SwiftUI
+
+/// The setup window's screens. Each says one thing, shows it, and has one main button.
+extension SetupView {
+    /// Step 0: the steps differ by password manager, so it asks first.
+    var intro: some View {
+        Screen(title: "Which password manager do you use?") {
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .frame(width: 80, height: 80)
+        } content: {
+            HStack(spacing: 12) {
+                ProviderCard(provider: .apple) {
+                    provider = .apple
+                    go(.browsers, animated: false)
+                }
+                ProviderCard(provider: .bitwarden) {
+                    provider = .bitwarden
+                    go(.browsers, animated: false)
+                }
+            }
+        }
+    }
+
+    /// Bitwarden's Touch ID: only the agent, which keeps the keys. The switch is in the extension.
+    var bitwarden: some View {
+        let waiting = model.agentStatus == .requiresApproval
+        return Screen(
+            back: PageAction("Back") { go(.browsers) },
+            step: 2,
+            steps: 2,
+            title: "Unlock Bitwarden with Touch ID",
+            subtitle: waiting ? "Allow Better Passwords in Login Items." : "No more typing your master password.",
+            note: model.bitwardenTouchIDOn ? nil : "Then turn it on in the extension's popup.",
+            secondary: model.bitwardenTouchIDOn ? nil : PageAction("Not Now") { finish() },
+            primary: model.bitwardenTouchIDOn
+                ? PageAction("Done") { finish() }
+                : waiting
+                    ? PageAction("Open System Settings") { SMAppService.openSystemSettingsLoginItems() }
+                    : PageAction("Turn On") { model.enableAgent() }
+        ) {
+            BitwardenTouchIDScene()
+        }
+    }
+
+    var browsers: some View {
+        Screen(
+            back: PageAction("Back") { go(.intro) },
+            step: 1,
+            steps: provider == .apple ? 3 : 2,
+            title: "Connect your browsers",
+            subtitle: model.installedBrowsers.isEmpty
+                ? "No supported browser found." : "Pick the ones you use \(provider.name) in.",
+            primary: PageAction("Connect", disabled: picked.isEmpty) {
+                model.connect(picked: picked)
+                go(provider == .apple ? .touchID : .bitwarden)
+            }
+        ) {
+            EmptyView()
+        } content: {
+            BrowserGrid(rows: model.browserRows, isOn: { picked.contains($0.browser.name) }) { row in
+                // browsers sharing a connection can only be picked together
+                let names = Set([row.browser.name] + row.sharedWith)
+                if picked.contains(row.browser.name) { picked.subtract(names) } else { picked.formUnion(names) }
+            }
+        }
+    }
+
+    var touchID: some View {
+        let waiting = askedForTouchID && !model.touchIDOn
+        let needsLoginItems = model.agentStatus == .requiresApproval
+        return Screen(
+            back: PageAction("Back") { go(.browsers) },
+            step: 2,
+            title: "Unlock with Touch ID",
+            subtitle: waiting
+                ? (needsLoginItems
+                    ? "Allow Better Passwords in Login Items."
+                    : SystemSettings.perAppControl
+                        ? "Follow the steps in System Settings." : "Turn on Better Passwords in Accessibility.")
+                : "No more typing the code from your Mac.",
+            note: model.touchIDOn
+                ? nil
+                : SystemSettings.perAppControl
+                    ? "Allowed in System Settings, used only to read that code."
+                    : "macOS asks for Accessibility, used only to read that code.",
+            secondary: model.touchIDOn ? nil : PageAction("Not Now") { go(.emails) },
+            primary: model.touchIDOn
+                ? PageAction("Continue") { go(.emails) }
+                : waiting
+                    ? PageAction("Open System Settings") {
+                        if needsLoginItems {
+                            SMAppService.openSystemSettingsLoginItems()
+                        } else {
+                            PermissionGuide.shared.show()
+                        }
+                    }
+                    : PageAction("Turn On") {
+                        askedForTouchID = true
+                        model.turnOnTouchID()
+                    }
+        ) {
+            CodeScene()
+        }
+    }
+
+    var emails: some View {
+        Screen(
+            back: PageAction("Back") { go(.touchID) },
+            step: 3,
+            title: "Suggest your email addresses",
+            subtitle: "On sign-up forms, from your contact card.",
+            note: model.emailsOn ? nil : "Optional. macOS asks for Contacts.",
+            secondary: model.emailsOn ? nil : PageAction("Not Now") { finish() },
+            primary: model.emailsOn
+                ? PageAction("Continue") { finish() }
+                : PageAction(model.contactsDenied ? "Open System Settings" : "Allow") { model.turnOnEmails() }
+        ) {
+            EmailScene()
+        }
+    }
+
+    /// Once set up: the same browsers and features as the steps, each changed in place.
+    var overview: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            HStack(spacing: 12) {
+                // app icons have a margin of a tenth of their size: line the drawn icon up with the cards
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable()
+                    .frame(width: 52, height: 52)
+                    .padding(.leading, -5)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Better Passwords").font(.title2.bold())
+                    // whether it works in a browser at all: Touch ID and emails have their own rows below
+                    let connected = model.browserRows.contains { $0.state == .connected }
+                    Label(connected ? "Connected" : "Not connected", systemImage: "circle.fill")
+                        .labelStyle(StatusLabelStyle(color: connected ? .green : .red))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let update = model.availableUpdate, Updater.shared.isRunning {
+                Card {
+                    SettingRow(symbol: "arrow.down", tint: .gray, title: "Version \(update) is available") {
+                        Button("Update…") { Updater.shared.checkForUpdates() }
+                    }
+                }
+            }
+
+            Card(title: "Browsers") {
+                if model.installedBrowsers.isEmpty {
+                    Text("No supported browser found.")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 12)
+                }
+                BrowserGrid(rows: model.browserRows, isOn: { $0.state == .connected || $0.state == .blocked }) {
+                    row in
+                    if row.state == .connected || row.state == .blocked {
+                        model.disconnect(row.browser)
+                    } else {
+                        model.connect(row.browser)
+                    }
+                }
+                .padding(.vertical, 10)
+            }
+
+            // what's for each password manager, under the same tile as on the intro and in the extension
+            ProviderHeading(provider: .apple)
+                .padding(.bottom, -10)
+            Card {
+                SettingRow(
+                    symbol: "touchid", tint: .pink, title: "Touch ID unlock",
+                    open: model.touchIDOn ? { SystemSettings.open(.accessibility) } : nil
+                ) {
+                    if model.touchIDOn {
+                        AllowedLabel()
+                    } else if model.agentStatus == .requiresApproval {
+                        Button("Allow in Login Items…") { SMAppService.openSystemSettingsLoginItems() }
+                    } else {
+                        Button("Turn On") { model.turnOnTouchID() }
+                    }
+                }
+                Divider()
+                SettingRow(
+                    symbol: "envelope.fill", tint: .blue, title: "Email suggestions",
+                    open: model.emailsOn ? { SystemSettings.open(.contacts) } : nil
+                ) {
+                    if model.emailsOn {
+                        AllowedLabel()
+                    } else {
+                        Button(model.contactsDenied ? "Open System Settings" : "Turn On") { model.turnOnEmails() }
+                    }
+                }
+            }
+
+            ProviderHeading(provider: .bitwarden)
+                .padding(.bottom, -10)
+            // no permission of its own, so a state, not "Allowed": the switch per account is in the
+            // extension, and the agent it needs is Apple's too (Login Items would turn off both)
+            VStack(alignment: .leading, spacing: 6) {
+                Card {
+                    SettingRow(symbol: "touchid", tint: .pink, title: "Touch ID unlock") {
+                        if model.bitwardenTouchIDOn {
+                            Label("On", systemImage: "circle.fill")
+                                .labelStyle(StatusLabelStyle(color: .green))
+                                .foregroundStyle(.secondary)
+                        } else if model.agentStatus == .requiresApproval {
+                            Button("Allow in Login Items…") { SMAppService.openSystemSettingsLoginItems() }
+                        } else {
+                            Button("Turn On") { model.enableAgent() }
+                        }
+                    }
+                }
+                Text("Turn it on for each account in the extension's popup.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 2)
+            }
+
+            if let error = model.lastError {
+                Text(error).foregroundStyle(.red).font(.callout)
+            }
+
+            HStack {
+                Button("Remove Setup…") { confirmingRemoval = true }
+                Spacer()
+                Button("Done") { NSApp.keyWindow?.close() }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+
+    /// Before anything else: the app has to be in Applications, where browsers and macOS find it.
+    var move: some View {
+        Screen(
+            title: "Move to Applications",
+            subtitle: "Better Passwords runs from your Applications folder.",
+            note: moveError,
+            secondary: PageAction("Quit") { NSApp.terminate(nil) },
+            primary: PageAction("Move to Applications") {
+                Task {
+                    do {
+                        try await AppLocation.moveToApplications()
+                        NSApp.terminate(nil)
+                    } catch {
+                        moveError = error.localizedDescription
+                    }
+                }
+            }
+        ) {
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .frame(width: 80, height: 80)
+        }
+    }
+}
