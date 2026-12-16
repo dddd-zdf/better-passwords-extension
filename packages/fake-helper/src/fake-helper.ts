@@ -40,6 +40,8 @@ export interface VaultEntry {
   password: string;
   /** Other hostnames the helper also offers this login on, as Apple's does for a sibling subdomain or related domain. */
   alsoOfferedOn?: string[];
+  /** Additional saved sites on this entry. Codes can still be keyed to the primary hostname. */
+  savedSites?: string[];
   /** A verification code set up for this login. */
   totp?: { secret: string } & TotpOptions;
 }
@@ -240,15 +242,19 @@ export class FakeHelper {
     const { session, request } = opened;
     // the real helper quits on a query without a site
     if (typeof request.URL !== "string" || request.URL === "") throw new HelperQuit();
-    const matches = this.vault.filter((e) => e.hostname === request.URL || e.alsoOfferedOn?.includes(request.URL));
+    const matches = this.vault.filter(
+      (e) =>
+        e.hostname === request.URL || e.alsoOfferedOn?.includes(request.URL) || e.savedSites?.includes(request.URL),
+    );
+    const sites = (e: VaultEntry) => [e.hostname, ...(e.savedSites ?? [])];
     let entries: LoginEntry[];
     if (message.cmd === Command.GetLoginNamesForUrl) {
       // like the real helper may, leave the field out for a login without a username
-      entries = matches.map((e) => ({ ...(e.username ? { USR: e.username } : {}), sites: [e.hostname] }) as LoginEntry);
+      entries = matches.map((e) => ({ ...(e.username ? { USR: e.username } : {}), sites: sites(e) }) as LoginEntry);
     } else {
       entries = matches
         .filter((e) => e.username === request.USR)
-        .map((e) => ({ USR: e.username, PWD: e.password, sites: [e.hostname] }));
+        .map((e) => ({ USR: e.username, PWD: e.password, sites: sites(e) }));
     }
     const result =
       entries.length > 0 ? { STATUS: QueryStatus.Success, Entries: entries } : { STATUS: QueryStatus.NoResults };

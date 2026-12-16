@@ -175,11 +175,12 @@ export class AppleAccount implements Account {
    */
   async #logins({ hostname }: URL, tab: Tab = PROBE_TAB): Promise<LoginItem[]> {
     const client = await this.#session.unlockedClient();
-    return (await client.getLogins(hostname, tab)).map(({ username, sites }) => ({
-      id: loginId(username, sites[0]),
-      username,
-      sites,
-    }));
+    const unique = new Map<string, LoginItem>();
+    for (const { username, sites } of await client.getLogins(hostname, tab)) {
+      const key = JSON.stringify([username, [...sites].sort()]);
+      if (!unique.has(key)) unique.set(key, { id: loginId(username, sites[0]), username, sites });
+    }
+    return [...unique.values()];
   }
 
   /** There's nothing to look up: the id says it all. */
@@ -216,7 +217,7 @@ export class AppleAccount implements Account {
     const client = await this.#session.unlockedClient();
     const chosen = (await this.#codes(client, url)).find((code) => oneTimeCodeId(code) === id);
     if (!chosen) throw new Error(t("error_code_gone"));
-    return client.currentOneTimeCode(chosen, [url.href], tab);
+    return client.currentOneTimeCode(chosen, [chosen.lookupURL ?? url.href], tab);
   }
 
   /**
@@ -276,8 +277,7 @@ export class AppleAccount implements Account {
   /** The codes for a page, asked for a stand-in tab, like logins (see PROBE_TAB). */
   async #codes(client: ApplePasswordsClient, url: URL) {
     const windows = (await this.deps.windows?.()) ?? false;
-    const usernames = async () => (await this.#logins(url)).map((login) => login.username);
-    return findOneTimeCodes(client, [url.href], PROBE_TAB, windows, usernames);
+    return findOneTimeCodes(client, [url.href], PROBE_TAB, windows, () => client.getLogins(url.hostname, PROBE_TAB));
   }
 
   #pairingCodeUnlock(): PairingCodeUnlock {

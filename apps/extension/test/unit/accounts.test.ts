@@ -515,6 +515,51 @@ describe("Accounts settings", () => {
 describe("AppleAccount", () => {
   const vault = [{ hostname: "example.com", username: "alice", password: "pw" }];
 
+  it("lists identical Apple login matches once but keeps distinct saved sites", async () => {
+    const helper = new FakeHelper({
+      windows: true,
+      vault: [
+        ...vault,
+        ...vault,
+        { hostname: "other.test", alsoOfferedOn: [PAGE.hostname], username: "alice", password: "other" },
+      ],
+    });
+    const account = new AppleAccount("apple", { openTransport: () => new MemoryTransport(helper) });
+    await account.unlock.requestCode(false);
+    await account.unlock.verifyCode(helper.currentCode ?? "");
+    expect((await account.logins.forPage(PAGE)).map((login) => login.sites)).toEqual([["example.com"], ["other.test"]]);
+  });
+
+  it("lists and fills a Windows code on an explicitly saved second site, rechecking before fill", async () => {
+    const totp = { secret: "JBSWY3DPEHPK3PXP" };
+    const helper = new FakeHelper({
+      windows: true,
+      vault: [
+        { hostname: PAGE.hostname, username: "bob", password: "pw", totp },
+        { hostname: "signin.test", username: "alice", password: "pw", savedSites: [PAGE.hostname], totp },
+        { hostname: "unrelated.test", username: "carol", password: "pw", alsoOfferedOn: [PAGE.hostname], totp },
+      ],
+    });
+    const account = new AppleAccount("apple", {
+      windows: async () => true,
+      openTransport: () => new MemoryTransport(helper),
+    });
+    await account.unlock.requestCode(false);
+    await account.unlock.verifyCode(helper.currentCode ?? "");
+    const codes = await account.oneTimeCodes.forPage(PAGE);
+    expect(codes.map(({ username, domain }) => [username, domain])).toEqual([
+      ["bob", PAGE.hostname],
+      ["alice", "signin.test"],
+    ]);
+    const id = codes[1]?.id ?? "";
+    expect(await account.oneTimeCodes.code(PAGE, id, { tabId: 4 })).toMatch(/^\d{6}$/);
+    expect(helper.oneTimeCodeFills).toEqual([{ username: "alice", frameURLs: ["https://signin.test/"] }]);
+    expect(helper.oneTimeCodeReads.some((read) => read.frameURLs.includes("https://unrelated.test/"))).toBe(false);
+    helper.vault.splice(1, 1);
+    await expect(account.oneTimeCodes.code(PAGE, id, { tabId: 4 })).rejects.toThrow();
+    expect(helper.oneTimeCodeFills).toHaveLength(1);
+  });
+
   function apple(touchId?: { code: () => string }) {
     const helper = new FakeHelper({ vault });
     const account = new AppleAccount("apple", {

@@ -829,6 +829,8 @@ function loginList(
   { logins, chosen, linked }: LoginsResult,
   sources: Map<string, AccountView> | undefined,
 ) {
+  const counts = new Map<string, number>();
+  for (const { username } of logins) counts.set(username, (counts.get(username) ?? 0) + 1);
   const items = logins.map(({ ref, username, account, site }) => {
     const source = sources?.get(account);
     const button = h(
@@ -840,7 +842,7 @@ function loginList(
           : t("fill_username", { username }),
       },
       avatar(username, source),
-      loginName(username, ref === linked ? site : undefined),
+      loginName(username, ref === linked || (counts.get(username) ?? 0) > 1 ? site : undefined),
     );
     button.addEventListener("click", () => void fill(tabId, ref));
     return { ref, li: h("li", {}, button) };

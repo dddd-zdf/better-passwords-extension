@@ -51,21 +51,55 @@ describe("findOneTimeCodes", () => {
   const tab = { tabId: 7 };
   const page = (hostname: string) => [`https://${hostname}/2fa`];
 
+  it("supplements a partial Windows listing even when it already has another account's code", async () => {
+    const client = {
+      getOneTimeCodes: async () => ({ codes: [code("alice")], requiresAuthentication: false }),
+      searchOneTimeCodes: async () => ({ codes: [code("bob"), code("unrequested")], requiresAuthentication: false }),
+    };
+    const found = await findOneTimeCodes(client, page("example.com"), tab, true, async () => [
+      { username: "alice", sites: [] },
+      { username: "bob", sites: [] },
+    ]);
+    expect(found.map((item) => item.username)).toEqual(["alice", "bob"]);
+  });
+
+  it("never combines separate logins or accepts another site's answer for a saved alias", async () => {
+    const searchOneTimeCodes = vi.fn(async () => ({
+      codes: [] as ReturnType<typeof code>[],
+      requiresAuthentication: false,
+    }));
+    searchOneTimeCodes.mockResolvedValueOnce({ codes: [], requiresAuthentication: false }).mockResolvedValueOnce({
+      codes: [code("alice", "wrong.test"), code("other", "signin.test"), code("alice", "signin.test", "messages")],
+      requiresAuthentication: false,
+    });
+    const client = { getOneTimeCodes: async () => ({ codes: [], requiresAuthentication: false }), searchOneTimeCodes };
+    const logins = async () => [
+      { username: "alice", sites: ["https://example.com/mfa", "signin.test"] },
+      { username: "alice", sites: ["unrelated.test"] },
+      { username: "alice", sites: ["sub.example.com", "sibling.test"] },
+    ];
+    expect(await findOneTimeCodes(client, page("example.com"), tab, true, logins)).toEqual([]);
+    expect(searchOneTimeCodes.mock.calls).toEqual([
+      [page("example.com"), tab, "alice"],
+      [["https://signin.test/"], tab, "alice"],
+    ]);
+  });
+
   async function setup(windows: boolean) {
     const helper = new FakeHelper({ vault, windows });
     const client = await ApplePasswordsClient.connect(new MemoryTransport(helper));
     await client.requestChallenge();
     await client.verifyCode(helper.currentCode ?? "");
-    const usernames = vi.fn(async (hostname: string) => (await client.getLogins(hostname, tab)).map((l) => l.username));
-    return { helper, client, usernames };
+    const logins = vi.fn(async (hostname: string) => client.getLogins(hostname, tab));
+    return { helper, client, logins };
   }
 
   it("on Windows, asks about each of the site's accounts: the helper lists none for a whole site", async () => {
-    const { helper, client, usernames } = await setup(true);
+    const { helper, client, logins } = await setup(true);
     expect((await client.getOneTimeCodes(page("example.com"), tab)).codes).toEqual([]);
     helper.oneTimeCodeReads.length = 0;
 
-    const codes = await findOneTimeCodes(client, page("example.com"), tab, true, () => usernames("example.com"));
+    const codes = await findOneTimeCodes(client, page("example.com"), tab, true, () => logins("example.com"));
     expect(codes.map((code) => [code.username, code.domain, code.source])).toEqual([["alice", "example.com", "totp"]]);
     expect(helper.oneTimeCodeReads).toEqual([
       { frameURLs: page("example.com") },
@@ -80,23 +114,23 @@ describe("findOneTimeCodes", () => {
 
   it("asks about each account once, and never without a username", async () => {
     const { helper, client } = await setup(true);
-    await findOneTimeCodes(client, page("example.com"), tab, true, async () => ["alice", "", "alice"]);
+    await findOneTimeCodes(client, page("example.com"), tab, true, async () =>
+      ["alice", "", "alice"].map((username) => ({ username, sites: [] })),
+    );
     expect(helper.oneTimeCodeReads.map((read) => read.username)).toEqual([undefined, "alice"]);
   });
 
   it("finds nothing on a Windows site without codes", async () => {
-    const { client, usernames } = await setup(true);
-    expect(await findOneTimeCodes(client, page("no-codes.test"), tab, true, () => usernames("no-codes.test"))).toEqual(
-      [],
-    );
+    const { client, logins } = await setup(true);
+    expect(await findOneTimeCodes(client, page("no-codes.test"), tab, true, () => logins("no-codes.test"))).toEqual([]);
   });
 
   it("on a Mac, takes the site's list as it is", async () => {
-    const { helper, client, usernames } = await setup(false);
-    const codes = await findOneTimeCodes(client, page("example.com"), tab, false, () => usernames("example.com"));
+    const { helper, client, logins } = await setup(false);
+    const codes = await findOneTimeCodes(client, page("example.com"), tab, false, () => logins("example.com"));
     expect(codes.map((code) => code.username)).toEqual(["alice"]);
-    expect(await findOneTimeCodes(client, page("no-codes.test"), tab, false, () => usernames("x"))).toEqual([]);
-    expect(usernames).not.toHaveBeenCalled();
+    expect(await findOneTimeCodes(client, page("no-codes.test"), tab, false, () => logins("x"))).toEqual([]);
+    expect(logins).not.toHaveBeenCalled();
     expect(helper.oneTimeCodeReads).toHaveLength(2);
   });
 });

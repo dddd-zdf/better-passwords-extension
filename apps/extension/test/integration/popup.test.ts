@@ -343,6 +343,23 @@ describe("the popup's settings", () => {
 });
 
 describe("the popup's site", () => {
+  it("shows which saved site each repeated username belongs to", async () => {
+    const logins = [
+      { account: "apple", ref: "one", username: "alice", site: "example.com" },
+      { account: "apple", ref: "two", username: "alice", site: "signin.test" },
+      { account: "apple", ref: "three", username: "bob", site: "example.com" },
+    ];
+    const { answer } = appleBackground({
+      state: "unlocked",
+      more: (request) => (request.type === "list-logins" ? { hostname: "example.com", logins } : undefined),
+    });
+    await openPage("popup", answer);
+    expect(Array.from(document.querySelectorAll("button.login .detail"), (row) => row.textContent)).toEqual([
+      "example.com",
+      "signin.test",
+    ]);
+  });
+
   const listed = (request: { type: string }) =>
     request.type === "list-logins" ? { hostname: "example.com", logins: [] } : undefined;
 
