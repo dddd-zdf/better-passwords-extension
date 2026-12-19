@@ -31,6 +31,25 @@ test("unlocks from the inline menu and fills the form", async ({ context, siteUr
   await expect(page.locator("#user")).not.toBeFocused();
 });
 
+for (const field of ["#user", "#pass"]) {
+  test(`offers saved logins on ${field} of a sign-in without a form, next to a hidden sign-up`, async ({
+    context,
+    siteUrl,
+  }) => {
+    const page = await context.newPage();
+    await page.goto(`${siteUrl}/auth-tabs.html`);
+    await page.locator(field).click();
+    const menu = await menuFrame(page);
+    await choose(menu, words("menu_unlock_passwords"));
+    await menu.getByRole("textbox", { name: words("verification_code_field") }).fill(PAIRING_CODE);
+    await choose(menu, "e2e-user");
+    await expect(page.locator("#user")).toHaveValue("e2e-user");
+    await expect(page.locator("#pass")).toHaveValue("e2e-pass");
+    await expect(page.locator("#new-email")).toHaveValue("");
+    await expect(page.locator("#new-pass")).toHaveValue("");
+  });
+}
+
 test("moving to the next field opens a fresh menu that still fills", async ({ context, siteUrl }) => {
   const page = await context.newPage();
   await page.goto(`${siteUrl}/login.html`);
@@ -379,6 +398,28 @@ test.describe("typing a username", () => {
     await choose(menu, "alex@example.com");
     await expect(page.locator("#user")).toHaveValue("alex@example.com");
     await expect(page.locator("#pass")).toHaveValue("alex-pass");
+  });
+
+  test("lists the login last filled on the site first, marked Last used", async ({ context, siteUrl }) => {
+    const page = await context.newPage();
+    let menu = await unlockedMenu(page, siteUrl);
+    const usernames = async () => (await menu.locator(".row .title").allTextContents()).filter((t) => t.includes("@"));
+    expect(await usernames()).toEqual(["alice@example.com", "alex@example.com", "bob@example.com"]);
+    await expect(menu.getByText(words("last_used"))).toHaveCount(0);
+    await choose(menu, "bob@example.com");
+    await expect(page.locator("#pass")).toHaveValue("bob-pass");
+
+    await page.reload();
+    await page.locator("#user").click();
+    menu = await menuFrame(page);
+    await expect(menu.getByText("bob@example.com")).toBeVisible();
+    expect(await usernames()).toEqual(["bob@example.com", "alice@example.com", "alex@example.com"]);
+    await expect(menu.locator(".row").first().getByText(words("last_used"))).toBeVisible();
+
+    // typed past it: the others are left, unmarked
+    await page.locator("#user").pressSequentially("al");
+    await expect(menu.getByText("bob@example.com")).toHaveCount(0);
+    await expect(menu.getByText(words("last_used"))).toHaveCount(0);
   });
 
   test("ignores text the page puts in the field", async ({ context, siteUrl }) => {

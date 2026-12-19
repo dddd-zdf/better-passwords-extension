@@ -40,7 +40,7 @@ test("the popup welcomes, notices the setup, and moves on to the code", { tag: "
     };
   });
   await popup.getByRole("button", { name: words("setup_preview") }).click();
-  await expect(popup.getByRole("button", { name: /only lists what it would change/ })).toBeVisible();
+  await expect(popup.getByRole("button", { name: words("setup_preview_copied") })).toBeVisible();
   expect(await popup.evaluate(() => (window as unknown as { copied?: string }).copied)).toBe(SETUP_PREVIEW_COMMAND);
   await expect(popup.getByText(words("setup_waiting"))).toBeHidden();
   await popup.getByRole("button", { name: words("setup_copy_terminal") }).click();
@@ -96,6 +96,7 @@ test("the setup page follows along until unlocked", { tag: "@mac" }, async ({ co
   await setup.getByText(words("mode_minimal"), { exact: true }).click();
   await expect(setup.getByRole("radio", { name: /^Minimal/ })).toBeChecked();
   await setup.getByRole("button", { name: words("continue") }).click();
+  await setup.getByRole("button", { name: words("not_now") }).click();
 
   // opened again, the popup is its usual self
   const again = await context.newPage();

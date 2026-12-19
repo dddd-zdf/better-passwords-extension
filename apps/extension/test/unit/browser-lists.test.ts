@@ -1,14 +1,18 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ATTRIBUTE_ORIGINAL,
+  focusWithoutBrowserLists,
   hasHiddenAddressList,
   hasHiddenPasskeyList,
   hideBrowserLists,
   isReadOnly,
+  listsSavedPasswords,
   pageAutocomplete,
+  readOnlyAfterTyping,
+  readOnlyThisClick,
   restoreBrowserLists,
   showBrowserListsOnce,
-  skipAddressListThisClick,
+  skipBrowserListsThisClick,
   stopShowingBrowserLists,
   watchBrowserLists,
 } from "../../src/autofill/browser-lists.ts";
@@ -27,6 +31,7 @@ function field(autocomplete?: string, type?: string): HTMLInputElement {
 const observed = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   document.body.replaceChildren();
 });
 
@@ -78,6 +83,39 @@ describe("hideBrowserLists: passkeys", () => {
     form.setAttribute("autocomplete", "webauthn");
     hideBrowserLists(form);
     expect(form.getAttribute("autocomplete")).toBe("webauthn");
+  });
+});
+
+describe("hideBrowserLists: Firefox", () => {
+  it("sets off, which hides its form history too, and gives the page's value back", () => {
+    vi.stubEnv("FIREFOX", "true");
+    const input = field("username webauthn");
+    hideBrowserLists(input, PASSKEYS_ONLY);
+    expect(input.getAttribute("autocomplete")).toBe("off");
+    expect(hasHiddenPasskeyList(input)).toBe(true);
+    expect(hasHiddenAddressList(input)).toBe(false);
+    expect(pageAutocomplete(input)).toBe("username");
+    hideBrowserLists(input, PASSKEYS_ONLY);
+    expect(input.getAttribute("autocomplete")).toBe("off");
+    restoreBrowserLists(input);
+    expect(input.getAttribute("autocomplete")).toBe("username webauthn");
+  });
+
+  it("puts off back after the browser's list was shown once", () => {
+    vi.stubEnv("FIREFOX", "true");
+    const input = field("username webauthn");
+    hideBrowserLists(input, PASSKEYS_ONLY);
+    showBrowserListsOnce(input);
+    expect(input.getAttribute("autocomplete")).toBe("username webauthn");
+    stopShowingBrowserLists(input);
+    expect(input.getAttribute("autocomplete")).toBe("off");
+  });
+
+  it("leaves fields without the token alone", () => {
+    vi.stubEnv("FIREFOX", "true");
+    const input = field("username");
+    hideBrowserLists(input, PASSKEYS_ONLY);
+    expect(input.getAttribute("autocomplete")).toBe("username");
   });
 });
 
@@ -245,7 +283,120 @@ describe("hideBrowserLists: addresses", () => {
   });
 });
 
-describe("skipAddressListThisClick", () => {
+describe("focusWithoutBrowserLists", () => {
+  it("in Firefox, focuses the field while it's read-only, and gives it back writable", () => {
+    vi.stubEnv("FIREFOX", "true");
+    const input = field("username webauthn");
+    const during: boolean[] = [];
+    input.addEventListener("focus", () => during.push(input.readOnly, isReadOnly(input)));
+    focusWithoutBrowserLists(input);
+    expect(document.activeElement).toBe(input);
+    expect(during).toEqual([true, false]);
+    expect(input.readOnly).toBe(false);
+  });
+
+  it("leaves a field the page made read-only as it is", () => {
+    vi.stubEnv("FIREFOX", "true");
+    const input = field("username");
+    input.readOnly = true;
+    focusWithoutBrowserLists(input);
+    expect(document.activeElement).toBe(input);
+    expect(input.readOnly).toBe(true);
+  });
+
+  it("just focuses outside Firefox", () => {
+    const input = field("username webauthn");
+    let readOnly: boolean | undefined;
+    input.addEventListener("focus", () => (readOnly = input.readOnly));
+    focusWithoutBrowserLists(input);
+    expect(document.activeElement).toBe(input);
+    expect(readOnly).toBe(false);
+  });
+});
+
+describe("listsSavedPasswords: where the browser, turned off, would still list what it saved", () => {
+  it("is in username and password fields, new passwords too, but not in codes or cards", () => {
+    expect(listsSavedPasswords(field("username"), "login")).toBe(true);
+    expect(listsSavedPasswords(field("new-password", "password"), "new-password")).toBe(true);
+    // a password field we don't offer anything in
+    expect(listsSavedPasswords(field(undefined, "password"), undefined)).toBe(true);
+    expect(listsSavedPasswords(field("one-time-code"), "one-time-code")).toBe(false);
+    expect(listsSavedPasswords(field("cc-number"), "card")).toBe(false);
+    expect(listsSavedPasswords(field(), undefined)).toBe(false);
+  });
+
+  it("leaves the browser's passkeys and addresses alone where a click is to show them", () => {
+    const passkey = field("username webauthn");
+    expect(listsSavedPasswords(passkey, "login")).toBe(false);
+    hideBrowserLists(passkey);
+    expect(listsSavedPasswords(passkey, "login")).toBe(true);
+    const email = field(undefined, "email");
+    expect(listsSavedPasswords(email, "email")).toBe(false);
+    hideBrowserLists(email);
+    expect(listsSavedPasswords(email, "email")).toBe(true);
+  });
+
+  it("is nowhere in Firefox, which stops listing them itself", () => {
+    vi.stubEnv("FIREFOX", "true");
+    expect(listsSavedPasswords(field("username"), "login")).toBe(false);
+    vi.unstubAllEnvs();
+  });
+});
+
+describe("readOnlyThisClick", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("keeps any field read-only until just after the click, which our detection ignores", () => {
+    vi.useFakeTimers();
+    const input = field("username");
+    readOnlyThisClick(input);
+    expect(input.readOnly).toBe(true);
+    expect(isReadOnly(input)).toBe(false);
+    input.click();
+    vi.runAllTimers();
+    expect(input.readOnly).toBe(false);
+  });
+
+  it("leaves a field the page made read-only as it is", () => {
+    vi.useFakeTimers();
+    const input = field("username");
+    input.readOnly = true;
+    readOnlyThisClick(input);
+    input.click();
+    vi.runAllTimers();
+    expect(isReadOnly(input)).toBe(true);
+  });
+});
+
+describe("readOnlyAfterTyping", () => {
+  it("is writable again before the next key does anything, whatever the page does with it", () => {
+    const input = field("username");
+    input.addEventListener("keydown", (event) => event.stopPropagation());
+    readOnlyAfterTyping(input);
+    expect(input.readOnly).toBe(true);
+    // ours, not the page's: the field is still one to fill
+    expect(isReadOnly(input)).toBe(false);
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
+    expect(input.readOnly).toBe(false);
+  });
+
+  it("is writable again soon without another key, and a field the page made read-only stays so", () => {
+    vi.useFakeTimers();
+    const input = field("username");
+    readOnlyAfterTyping(input);
+    vi.runAllTimers();
+    expect(input.readOnly).toBe(false);
+    input.readOnly = true;
+    readOnlyAfterTyping(input);
+    vi.runAllTimers();
+    expect(input.readOnly).toBe(true);
+    vi.useRealTimers();
+  });
+});
+
+describe("skipBrowserListsThisClick", () => {
   afterEach(() => {
     vi.useRealTimers();
   });
@@ -253,7 +404,7 @@ describe("skipAddressListThisClick", () => {
   it("does nothing until the browser has shown its address list on the field", () => {
     const input = field("email");
     hideBrowserLists(input);
-    skipAddressListThisClick(input);
+    skipBrowserListsThisClick(input);
     expect(input.readOnly).toBe(false);
   });
 
@@ -265,7 +416,7 @@ describe("skipAddressListThisClick", () => {
     input.dispatchEvent(new FocusEvent("focusin"));
     input.dispatchEvent(new FocusEvent("focusout"));
 
-    skipAddressListThisClick(input);
+    skipBrowserListsThisClick(input);
     expect(input.readOnly).toBe(true);
     expect(isReadOnly(input)).toBe(false);
     input.click();
@@ -280,9 +431,32 @@ describe("skipAddressListThisClick", () => {
     const input = field("email");
     hideBrowserLists(input);
     showBrowserListsOnce(input);
-    skipAddressListThisClick(input);
+    skipBrowserListsThisClick(input);
     expect(input.readOnly).toBe(true);
     vi.advanceTimersByTime(1000);
+    expect(input.readOnly).toBe(false);
+  });
+
+  it("in Firefox, also once its passkey list was shown on the field", () => {
+    vi.stubEnv("FIREFOX", "true");
+    const input = field("username webauthn");
+    hideBrowserLists(input, PASSKEYS_ONLY);
+    skipBrowserListsThisClick(input);
+    expect(input.readOnly).toBe(false);
+    showBrowserListsOnce(input);
+    input.dispatchEvent(new FocusEvent("focusin"));
+    input.dispatchEvent(new FocusEvent("focusout"));
+    skipBrowserListsThisClick(input);
+    expect(input.readOnly).toBe(true);
+  });
+
+  it("not for the passkey list outside Firefox", () => {
+    const input = field("username webauthn");
+    hideBrowserLists(input, PASSKEYS_ONLY);
+    showBrowserListsOnce(input);
+    input.dispatchEvent(new FocusEvent("focusin"));
+    input.dispatchEvent(new FocusEvent("focusout"));
+    skipBrowserListsThisClick(input);
     expect(input.readOnly).toBe(false);
   });
 
@@ -291,7 +465,7 @@ describe("skipAddressListThisClick", () => {
     hideBrowserLists(input);
     showBrowserListsOnce(input);
     input.readOnly = true;
-    skipAddressListThisClick(input);
+    skipBrowserListsThisClick(input);
     expect(isReadOnly(input)).toBe(true);
   });
 });

@@ -5,6 +5,7 @@ import { words } from "../support/messages.ts";
 import {
   appleBackground,
   bitwardenBackground,
+  browserManager,
   button,
   closePage,
   field,
@@ -74,7 +75,7 @@ describe("the popup's unlock, more", () => {
     const { answer } = appleBackground({ status: { companion: "needs-setup" } });
     await openPage("popup", answer);
     expect(text()).toContain(words("menu_enter_code", { computer: "Mac" }));
-    expect(text()).toContain("finish setting up the companion app");
+    expect(text()).toContain(words("popup_finish_companion_skip_code"));
     await typeCode();
     expect(button(words("finish_setting_up"))).toBeTruthy();
   });
@@ -340,6 +341,26 @@ describe("the popup's settings", () => {
     expect(world.settings.minimalMode).toBe(true);
     expect(passkeys().hidden).toBe(true);
   });
+
+  it("turns the browser's own password manager off and on, unless the user says no to the browser", async () => {
+    const { answer } = appleBackground({ state: "unlocked" });
+    await openPage("popup", answer);
+    const toggle = () => field(words("bp_turn_off_manager"));
+    browserManager.allow = false;
+    toggle().click();
+    await settle();
+    expect(toggle().checked).toBe(false);
+    browserManager.allow = true;
+    toggle().click();
+    await settle();
+    expect(browserManager.on).toBe(false);
+    // opened again, it shows what the browser says
+    await openPage("popup", answer);
+    expect(toggle().checked).toBe(true);
+    toggle().click();
+    await settle();
+    expect(browserManager).toMatchObject({ on: true, permission: false });
+  });
 });
 
 describe("the popup's site", () => {
@@ -467,5 +488,42 @@ describe("a bank's sign-in in a service's window on the page (docs/bank-connecti
     const { answer } = appleBackground({ state: "unlocked" });
     await openPage("popup", answer);
     expect(document.querySelector(".bank")).toBeNull();
+  });
+});
+
+describe("the popup's Hide My Email setting", () => {
+  const popupWith = (hideMyEmail: boolean, signedOut: () => boolean) =>
+    appleBackground({
+      state: "unlocked",
+      settings: { hideMyEmail },
+      more: (request) =>
+        request.type === "icloud-signed-out" ? signedOut() : request.type === "open-icloud" ? null : undefined,
+    }).answer;
+  const link = () =>
+    [...document.querySelectorAll<HTMLElement>("button.under-toggle")].filter((element) => !element.hidden);
+
+  it("offers to sign in to iCloud while it's on and the browser is signed out", async () => {
+    const page = await openPage(
+      "popup",
+      popupWith(true, () => true),
+    );
+    expect(link().map((element) => element.textContent)).toEqual([words("popup_icloud_sign_in")]);
+    link()[0]?.click();
+    await settle();
+    expect(page.requests.map((r) => r.type)).toContain("open-icloud");
+  });
+
+  it("offers nothing while signed in, and doesn't even ask iCloud while it's off", async () => {
+    await openPage(
+      "popup",
+      popupWith(true, () => false),
+    );
+    expect(link()).toEqual([]);
+    const off = await openPage(
+      "popup",
+      popupWith(false, () => true),
+    );
+    expect(link()).toEqual([]);
+    expect(off.requests.map((r) => r.type)).not.toContain("icloud-signed-out");
   });
 });

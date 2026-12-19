@@ -1,12 +1,17 @@
 import { BrowserDropdown } from "@/src/autofill/browser-dropdown.ts";
+import { browserFilled } from "@/src/autofill/browser-fill.ts";
 import {
   ATTRIBUTE_ORIGINAL,
   asksForPasskeys,
+  focusWithoutBrowserLists,
   hasHiddenAddressList,
   hasHiddenPasskeyList,
+  listsSavedPasswords,
+  readOnlyAfterTyping,
+  readOnlyThisClick,
   restoreBrowserLists,
   showBrowserListsOnce,
-  skipAddressListThisClick,
+  skipBrowserListsThisClick,
   stopShowingBrowserLists,
 } from "@/src/autofill/browser-lists.ts";
 import { cardFields } from "@/src/autofill/card-fields.ts";
@@ -103,6 +108,14 @@ export default defineContentScript({
     // browser's, so the browser's lists aren't hidden then (see browser-lists.content.ts).
     // Undefined until the settings are read: nothing opens on focus meanwhile.
     let minimal: boolean | undefined;
+    // point out the browser's own password manager when it fills a login form too (a setting)
+    let browserFillHint = true;
+    // the user turned the browser's own password manager off (a copy of the browser's setting)
+    let browserPasswordsOff = false;
+    // the menu opens by itself (a setting)
+    let inlineMenu = true;
+    // the last menu asked for on this page can't show that line (not set up yet, or no menu here)
+    let noBrowserFillLine = false;
     const menuIcons = new MenuIcons((fields) => send({ type: "menu-icons", fields }));
     // the browser's own list on a field, which a click on our icon must close (see browser-dropdown.ts)
     const browserDropdown = new BrowserDropdown();
@@ -138,9 +151,16 @@ export default defineContentScript({
       const done = () => {
         if (browserList === field) browserList = undefined;
       };
-      if (!showBrowserListsOnce(field, done)) return;
-      browserList = field;
-      browserListUsed = now;
+      // Firefox reads the field's autocomplete as the field gets focus, not on a click: it gets focus
+      // again now, which opens Firefox's list at once (see browser-lists.ts)
+      const refocus = import.meta.env.FIREFOX && isFocused(field);
+      if (refocus) field.blur();
+      const shown = showBrowserListsOnce(field, done);
+      if (shown) {
+        browserList = field;
+        browserListUsed = now || import.meta.env.FIREFOX;
+      }
+      if (refocus || (shown && import.meta.env.FIREFOX)) field.focus({ preventScroll: true });
     }
 
     /** Keeps the menu closed on `field`, and on the fields that go with it (see dismissedGroup). */
@@ -179,6 +199,10 @@ export default defineContentScript({
       if (ticket !== request || !isFocused(field)) return;
       const passkeys = hasHiddenPasskeyList(field);
       const quiet = !asked;
+      if (kind === "login" || kind === "email") {
+        noBrowserFillLine = nonce === undefined || show === "none" || show === "setup";
+      }
+      const browserFill = hintsBrowserFill(field, kind);
       if (nonce === undefined) {
         menu.close();
         // no menu here, so nothing can show the browser's lists on request: give them back
@@ -200,7 +224,7 @@ export default defineContentScript({
           menu.close();
         }
       } else if (show === "email" && kind === "email") {
-        menu.open(field, "email", kind, nonce, { logins: signIn, passkeys, quiet });
+        menu.open(field, "email", kind, nonce, { logins: signIn, passkeys, quiet, browserFilled: browserFill });
         typedWhileAsking(field, kind, before);
       } else if (show === "codes" && kind === "one-time-code") {
         menu.open(field, "codes", kind, nonce, { quiet });
@@ -209,7 +233,12 @@ export default defineContentScript({
       } else if (show === "logins" || show === "generate" || show === "locked" || show === "setup") {
         // "locked" and "setup" too: login fields include guessed usernames, but only next to a
         // password field, and the email field is usually the first one people click
-        menu.open(field, show, kind, nonce, { orGenerate: orGenerate ?? false, passkeys, quiet });
+        menu.open(field, show, kind, nonce, {
+          orGenerate: orGenerate ?? false,
+          passkeys,
+          quiet,
+          browserFilled: browserFill,
+        });
         typedWhileAsking(field, kind, before);
       } else {
         menu.close();
@@ -241,6 +270,20 @@ export default defineContentScript({
      */
     function offerPasskeys() {
       if (menu.isOpen && menu.anchor && hasHiddenPasskeyList(menu.anchor)) tellMenu({ type: "menu-passkeys" });
+    }
+
+    /**
+     * Tells the open menu that the browser's own password manager filled its form after the menu
+     * opened: the user picked one of the browser's passwords, or the browser filled the page as it
+     * loaded under a menu already open on an autofocused field. The menu ignores repeats.
+     */
+    function offerBrowserFillHint() {
+      if (menu.isOpen && menu.anchor && hintsBrowserFill(menu.anchor)) tellMenu({ type: "menu-browser-filled" });
+    }
+
+    /** Whether the menu on `field` points out that the browser filled its form too (see browser-fill.ts). */
+    function hintsBrowserFill(field: HTMLInputElement, kind = fieldKind(field)): boolean {
+      return browserFillHint && (kind === "login" || kind === "email") && browserFilled(field);
     }
     const listsHidden = new MutationObserver((records) => {
       if (records.some((record) => record.target === menu.anchor)) offerPasskeys();
@@ -283,15 +326,18 @@ export default defineContentScript({
         return;
       }
       dismiss(undefined);
-      // focused by script, not a click: the browser shows no passkey list for that. Already focused
-      // by a click, it may show one, which would stay open over our menu: that closes it.
-      if (!isFocused(field)) field.focus({ preventScroll: true });
+      // focused without the browser's list (see focusWithoutBrowserLists). Already focused by a
+      // click, it may show one, which would stay open over our menu: that closes it.
+      if (!isFocused(field)) focusWithoutBrowserLists(field, { preventScroll: true });
       else browserDropdown.close(field);
       offerFor(field, true);
     }
 
     /** Minimal mode on or off, from the settings; on, any change to them may change which fields get icons. */
     function applySettings(settings: unknown) {
+      browserFillHint = (settings as Partial<Settings> | undefined)?.browserFillHint !== false;
+      browserPasswordsOff = (settings as Partial<Settings> | undefined)?.browserPasswordsOff === true;
+      inlineMenu = (settings as Partial<Settings> | undefined)?.inlineMenu !== false;
       const on = (settings as Partial<Settings> | undefined)?.minimalMode === true;
       if (on === minimal) {
         if (on) menuIcons.refresh();
@@ -311,6 +357,11 @@ export default defineContentScript({
     browser.storage.onChanged.addListener(settingsChanged);
     // an orphaned copy (extension updated or disabled) has lost browser.storage by now
     ctx.onInvalidated(() => browser.storage?.onChanged.removeListener(settingsChanged));
+
+    /** Turned off, the browser would still list the passwords it saved before, over our menu. */
+    function keepsListClosed(field: HTMLInputElement): boolean {
+      return browserPasswordsOff && listsSavedPasswords(field, fieldKind(field));
+    }
 
     /** The field a press on `target` is for: the field itself, or the one its label is for. */
     function fieldPressed(target: EventTarget | null): HTMLInputElement | undefined {
@@ -403,7 +454,7 @@ export default defineContentScript({
         }
         // after the browser's turn, a click on the field's text is ours again: the token goes out
         // before the browser sees this click (with no passkeys, its list never even showed), and
-        // the address list skips it (see browser-lists.ts)
+        // the browser's list skips it where "off" no longer hides it (see browser-lists.ts)
         if (event.button === 0 && browserList && target === browserList) {
           if (!browserListUsed) {
             browserListUsed = true;
@@ -412,7 +463,7 @@ export default defineContentScript({
           const field = browserList;
           browserList = undefined;
           stopShowingBrowserLists(field);
-          skipAddressListThisClick(field);
+          skipBrowserListsThisClick(field);
           // the browser's address list is likely still open, and stays open until the field loses
           // focus (no script can press Escape): a moment out of the field closes it
           if (hasHiddenAddressList(field)) {
@@ -422,12 +473,27 @@ export default defineContentScript({
           offerFor(field, true);
           return;
         }
-        // any later click in a field whose address list the browser has shown: it skips this one
-        if (event.button === 0 && target instanceof HTMLInputElement) skipAddressListThisClick(target);
         // a click on the field's label is one on the field: the menu stays (the browser takes focus
         // off the field and gives it back, which the menu, still on that field, rides out)
         const field = fieldPressed(target);
         pressed = event.button === 0 ? field : undefined;
+        // any later click in a field where the browser has shown its list, or on its label: it skips
+        // this one (a label's click gives the field focus, which Firefox opens its list on)
+        if (event.button === 0 && field) skipBrowserListsThisClick(field);
+        // the browser filled the form: its list of saved passwords would open over our menu, right on
+        // the line that says so. Minimal mode: a click in the field is the browser's
+        if (
+          event.isTrusted &&
+          event.button === 0 &&
+          field &&
+          minimal === false &&
+          inlineMenu &&
+          !noBrowserFillLine &&
+          hintsBrowserFill(field)
+        ) {
+          readOnlyThisClick(field);
+        }
+        if (event.isTrusted && event.button === 0 && field && keepsListClosed(field)) readOnlyThisClick(field);
         const clicked = field ?? target;
         if (menu.isOpen && clicked !== menu.element && clicked !== menu.anchor) menu.close();
         // minimal mode: a click in a passkey field is the browser's, which shows its list over our menu
@@ -438,6 +504,8 @@ export default defineContentScript({
         // clicking the field while nothing typed matches brings every login back, and shows the
         // menu that opened hidden for having nothing saved
         if (menu.isOpen && !menu.isShowing && clicked === menu.anchor) filterMenu("", true);
+        // the browser filled the form as the page loaded, under a menu opened on focus before that
+        if (menu.isOpen && clicked === menu.anchor) offerBrowserFillHint();
         // clicking a field whose menu was dismissed asks for it again (minimal mode: its icon does)
         if (!minimal && field && (field === dismissed || dismissedGroup.has(field))) {
           dismiss(undefined);
@@ -491,8 +559,20 @@ export default defineContentScript({
       document,
       "input",
       (event) => {
+        // the browser filling a password it saved (a pick from its own list): it marks the fields
+        // filled right after this event
+        if (event.isTrusted && menu.isOpen) setTimeout(offerBrowserFillHint);
         // only the user's own typing: text the page sets itself must not probe which logins match
         const target = deepTarget(event);
+        if (
+          event.isTrusted &&
+          !(event as InputEvent).isComposing &&
+          target instanceof HTMLInputElement &&
+          target !== browserList &&
+          keepsListClosed(target)
+        ) {
+          readOnlyAfterTyping(target);
+        }
         if (!event.isTrusted || !menu.isOpen || target !== menu.anchor) return;
         const kind = fieldKind(target);
         if (filters(menu.anchor, kind)) {

@@ -38,7 +38,7 @@
 }
 
 .tile-strongbox {
-  background: linear-gradient(180deg, #34b38a, #1d8a66);
+  background: linear-gradient(180deg, #2a5bc8, #1541a5);
 }
 
 .tile-other {
@@ -48,7 +48,7 @@
 /* a login's source, on its icon (the inline menu always shows it; the popup with several password managers) */
 .tile.source {
   position: absolute;
-  right: -3px;
+  inset-inline-end: -3px;
   bottom: -3px;
   width: 13px;
   height: 13px;

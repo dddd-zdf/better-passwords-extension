@@ -26,10 +26,12 @@ import { type Caller, callerOf, mayAsk } from "@/src/background/access.ts";
 import { BankConnections } from "@/src/background/bank-connections.ts";
 import { injectContentScripts, manifestMatches, registerContentScripts } from "@/src/background/content-scripts.ts";
 import { hostPattern, InsecureHosts } from "@/src/background/insecure-hosts.ts";
+import { LastUsed } from "@/src/background/last-used.ts";
 import { MenuNonces } from "@/src/background/menu-nonces.ts";
 import { CANT_UNLOCK, MenuOffers, unlockable } from "@/src/background/menu-offers.ts";
 import { TabMemory } from "@/src/background/tab-memory.ts";
 import { addInsecurePageHint } from "@/src/background/toolbar-hint.ts";
+import { applyBrowserPasswordsOff, browserPasswordsOff } from "@/src/browser-passwords.ts";
 import { CLEAR_CLIPBOARD_ALARM, CLEAR_CLIPBOARD_MS, clearClipboard } from "@/src/clipboard.ts";
 import { Companion } from "@/src/companion.ts";
 import { fillCredentials } from "@/src/fill.ts";
@@ -64,10 +66,19 @@ import { Saving } from "@/src/saving/plan.ts";
 import { SaveCards } from "@/src/saving/save-cards.ts";
 import { toolbarAction } from "@/src/toolbar.ts";
 import { PendingUpdate } from "@/src/updates.ts";
-import { allowableHost, fillableUrl, frameOriginToFill, isInsecure } from "@/src/url-policy.ts";
+import {
+  allowableHost,
+  covers,
+  directFrameOrigin,
+  fillableUrl,
+  frameOriginToFill,
+  isInsecure,
+} from "@/src/url-policy.ts";
 import { AutomaticPairing } from "@/src/windows-pairing.ts";
 
 const KEEP_ALIVE = "keep-alive";
+/** Looks daily at whether the icloud.com sign-in is due a renewal (see ICloudAliases.renewIfDue). */
+const RENEW_ICLOUD = "renew-icloud";
 
 /** Apple Passwords' account, which every install starts with (see Accounts). */
 const APPLE_ACCOUNT = "apple";
@@ -92,6 +103,9 @@ const BITWARDEN_DEFAULTS: AccountSettings = {
 const signInFrames = new Map<number, URL>();
 
 export default defineBackground(() => {
+  // Firefox stops the background after 30 s without an event or a call, and what it holds in memory
+  // goes with it (unlocked accounts, open menus); a call now and then keeps it, as Manifest V2 did
+  if (import.meta.env.FIREFOX) setInterval(() => void browser.runtime.getPlatformInfo().catch(() => {}), 20_000);
   localizeBitwarden();
   // the companion app is Mac only; elsewhere it's never asked, nor offered
   const companion = new Companion(undefined, undefined, async () => (await platform()) === "mac");
@@ -162,6 +176,7 @@ export default defineBackground(() => {
   // also when accounts the extension unlocks lock for sitting unused (see AccountSettings.lockAfterMinutes)
   browser.alarms.onAlarm.addListener(({ name }) => {
     if (name === CLEAR_CLIPBOARD_ALARM) return void clearClipboard().catch(() => {});
+    if (name === RENEW_ICLOUD) return void aliases.renewIfDue().catch(() => {});
     for (const account of accounts.unlocked) void account.lockIfIdle?.().catch(() => {});
   });
 
@@ -233,8 +248,8 @@ export default defineBackground(() => {
     if (!accounts.all.every(unlockable)) await openSetupPage();
   });
 
-  function openSetupPage() {
-    return browser.tabs.create({ url: browser.runtime.getURL("/setup.html") });
+  function openSetupPage(step: "" | "#browser-passwords" = "") {
+    return browser.tabs.create({ url: browser.runtime.getURL(`/setup.html${step}`) });
   }
 
   // A downloaded version installs when that loses nothing: right away while locked, else once the
@@ -294,8 +309,25 @@ export default defineBackground(() => {
     register: (hosts) => registerContentScripts(hosts.map(hostPattern)),
     inject: (host) => injectContentScripts([hostPattern(host)]),
   });
-  browser.permissions.onAdded.addListener(() => void insecureHosts.permissionsAdded());
+  browser.permissions.onAdded.addListener(({ origins = [] }) => {
+    void insecureHosts.permissionsAdded();
+    // a site the user just allowed (in the popup or the browser's own menu) gets the content scripts
+    // in its open tabs, as it would have had them on load
+    const sites = origins.filter((origin) => manifestMatches().some((match) => covers(match, origin)));
+    if (sites.length > 0) void injectContentScripts(sites).catch(() => {});
+  });
   browser.permissions.onRemoved.addListener(() => void insecureHosts.permissionsRemoved());
+  // "privacy" is asked for only to turn the browser's own password manager off: done here too, as the
+  // popup that asked may have closed under the browser's prompt
+  browser.permissions.onAdded.addListener(({ permissions = [] }) => {
+    if ((permissions as string[]).includes("privacy")) {
+      void applyBrowserPasswordsOff().then(syncBrowserPasswords);
+    }
+  });
+  browser.permissions.onRemoved.addListener(({ permissions = [] }) => {
+    if ((permissions as string[]).includes("privacy")) void syncBrowserPasswords();
+  });
+  void syncBrowserPasswords();
 
   // For trying the update flow in a local build: WXT_SIMULATE_UPDATE=9.9.9 announces that version
   // on the first unlock, once per profile; "installing" it restarts the extension as it is.
@@ -309,7 +341,14 @@ export default defineBackground(() => {
     });
   }
 
-  const status = async (): Promise<Status> => ({ accounts: await accounts.views() });
+  const status = async (): Promise<Status> => {
+    const views = await accounts.views();
+    // asked by views() just now: Strongbox's databases that could be added here
+    const notAdded = strongbox.linked
+      ? strongbox.databases.filter((db) => !strongbox.added.includes(db.uuid)).length
+      : 0;
+    return { accounts: views, ...(notAdded > 0 ? { strongboxNotAdded: notAdded } : {}) };
+  };
 
   /** Status plus the companion app's, and what the popup should say about setup and updates. */
   async function fullStatus(): Promise<Status> {
@@ -437,7 +476,7 @@ export default defineBackground(() => {
     const context = (await relay(tabId, { type: "menu-new-password-context", nonce })) as
       | NewPasswordContext
       | undefined;
-    if (!context) throw new Error(t("error_field_gone"));
+    if (!context) throw new Error(t("page_changed"));
     return context;
   }
 
@@ -454,7 +493,7 @@ export default defineBackground(() => {
     const context = await newPasswordContext(tabId, nonce);
     if (!context.visible) return "menu-hidden";
     const url = await tabUrl(tabId);
-    if (!url) throw new Error("this page can't be filled");
+    if (!url) throw new Error(t("menu_couldnt_fill"));
     const fill = { type: "menu-fill-new-password", nonce, origin: url.origin, password, strength } as const;
     const reply = (await relay(tabId, fill).catch(() => undefined)) as { result: NewPasswordResult } | undefined;
     const result = reply?.result ?? "no-fields";
@@ -474,15 +513,44 @@ export default defineBackground(() => {
     allowed: async () => (await getSettings()).hideMyEmail && (await hasHideMyEmailConsent()),
     withoutICloudPlus,
   });
+  // The tab the menu opened to sign in to iCloud, whose sign-in form may show our hint for a while
+  const ICLOUD_TAB = "icloudTab";
+  const ICLOUD_TAB_MS = 10 * 60_000;
+  let openingICloud: Promise<void> = Promise.resolve();
+  async function openICloud(): Promise<void> {
+    const { id } = await browser.tabs.create({ url: "https://www.icloud.com/" });
+    await browser.storage.session.set({ [ICLOUD_TAB]: { id, at: Date.now() } });
+  }
+  async function isICloudTab(tabId: number): Promise<boolean> {
+    // the form may ask before the tab it's in has been noted
+    await openingICloud.catch(() => {});
+    const opened = (await browser.storage.session.get(ICLOUD_TAB))[ICLOUD_TAB] as
+      | { id?: number; at: number }
+      | undefined;
+    return opened?.id === tabId && Date.now() - opened.at < ICLOUD_TAB_MS;
+  }
   async function syncHideMyEmail(on: boolean) {
-    await aliases.setEnabled(on && (await hasHideMyEmailConsent()));
+    const enabled = on && (await hasHideMyEmailConsent());
+    await aliases.setEnabled(enabled);
+    if (!enabled) await browser.alarms.clear(RENEW_ICLOUD);
+    // one already set stays: this runs on every start of the worker, which would put it off each time
+    else if (!(await browser.alarms.get(RENEW_ICLOUD))) {
+      await browser.alarms.create(RENEW_ICLOUD, { delayInMinutes: 5, periodInMinutes: 24 * 60 });
+    }
   }
   void getSettings().then((settings) => syncHideMyEmail(settings.hideMyEmail));
+
+  // The login last filled on each site, listed first (docs/last-used.md)
+  const lastUsed = new LastUsed({
+    load: async () => (await browser.storage.local.get("lastUsedLogins")).lastUsedLogins,
+    save: (entries) => browser.storage.local.set({ lastUsedLogins: entries }),
+  });
 
   // What fields' menus offer (see MenuOffers)
   const offers = new MenuOffers({
     accounts,
     memory,
+    lastUsed,
     settings: getSettings,
     companion,
     aliases,
@@ -510,35 +578,38 @@ export default defineBackground(() => {
     },
   });
 
-  if (import.meta.env.FIREFOX) {
-    browser.permissions.onRemoved.addListener(() => {
-      void hasHideMyEmailConsent().then((allowed) => {
-        if (!allowed) return saveSettings({ hideMyEmail: false });
-      });
+  // Hide My Email goes off with what it needs: Firefox's data permissions, or access to icloud.com
+  browser.permissions.onRemoved.addListener(() => {
+    void hasHideMyEmailConsent().then(async (allowed) => {
+      if (!allowed && (await getSettings()).hideMyEmail) return saveSettings({ hideMyEmail: false });
     });
-    // These permissions are only for Hide My Email, so allowing them turns it on: from our popup
-    // (which Firefox may close as its prompt opens, before it hears the answer) or about:addons
-    browser.permissions.onAdded.addListener(() => {
+  });
+  if (import.meta.env.FIREFOX) {
+    // The data permissions are only for Hide My Email, so allowing them turns it on: from our popup
+    // (which Firefox may close as its prompt opens, before it hears the answer) or about:addons.
+    // Not any other permission: a site allowed, or the clipboard, leaves it as the user set it.
+    browser.permissions.onAdded.addListener((added) => {
+      if (!(added as { data_collection?: string[] }).data_collection?.length) return;
       void hasHideMyEmailConsent().then(async (allowed) => {
         if (!allowed) return;
         await saveSettings({ hideMyEmail: true });
         if (consentAsk) tellConsentMenu(consentAsk);
       });
     });
-    browser.runtime.onConnect.addListener((port) => {
-      if (port.name !== HME_CONSENT_PORT || port.sender?.url !== browser.runtime.getURL("/popup.html")) return;
-      const ask = consentAsk;
-      // closed: allowed, declined or dismissed, the menu shows what it now can
-      port.onDisconnect.addListener(() => {
-        if (!ask) return;
-        if (consentAsk === ask) consentAsk = undefined;
-        tellConsentMenu(ask);
-      });
-    });
   }
+  browser.runtime.onConnect.addListener((port) => {
+    if (port.name !== HME_CONSENT_PORT || port.sender?.url !== browser.runtime.getURL("/popup.html")) return;
+    const ask = consentAsk;
+    // closed: allowed, declined or dismissed, the menu shows what it now can
+    port.onDisconnect.addListener(() => {
+      if (!ask) return;
+      if (consentAsk === ask) consentAsk = undefined;
+      tellConsentMenu(ask);
+    });
+  });
 
   /**
-   * Firefox: the inline menu that asked to turn Hide My Email on, while the popup asks for the
+   * The inline menu that asked to turn Hide My Email on, while the popup asks for the
    * permissions (a page's frame can't ask itself). Kept a minute for the popup to pick up.
    */
   let consentAsk: { tabId: number; frameId: number; at: number } | undefined;
@@ -596,8 +667,10 @@ export default defineBackground(() => {
     name: (account) => saving.destination(account, "passkey").name,
   });
   browser.tabs.onRemoved.addListener((tabId) => passkeys.tabGone(tabId));
-  browser.tabs.onUpdated.addListener((tabId, change) => {
+  browser.tabs.onUpdated.addListener((tabId, change, tab) => {
     if (change.url) passkeys.tabGone(tabId);
+    // a sign-in that redirects again after the card showed: the card comes along (see SaveCards)
+    if (change.status === "complete") saveCards.pageLoaded(tabId, tab.url);
   });
 
   // The page script is in pages only while an account's passkeys are used (see usePasskeyScripts)
@@ -719,8 +792,9 @@ export default defineBackground(() => {
   async function askHideMyEmailConsent(tabId: number, frameId: number) {
     consentAsk = { tabId, frameId, at: Date.now() };
     try {
-      // Firefox's browserAction has openPopup; WXT's (Chrome's) types don't list it
-      await (browser.browserAction as unknown as { openPopup(): Promise<void> }).openPopup();
+      const action = toolbarAction() as { openPopup?: () => Promise<void> } | undefined;
+      if (!action?.openPopup) throw new Error("no openPopup");
+      await action.openPopup();
     } catch {
       // another panel is open, or the window lost focus meanwhile
       await browser.windows.create({
@@ -735,6 +809,13 @@ export default defineBackground(() => {
   /** No iCloud+: turn Hide My Email and its hint off, so email fields stop offering it. */
   async function withoutICloudPlus() {
     await saveSettings({ hideMyEmail: false, hideMyEmailHint: false });
+  }
+
+  /** Tells the content scripts whether the browser's own password manager is off; then the menu needn't offer it. */
+  async function syncBrowserPasswords() {
+    const off = await browserPasswordsOff().catch(() => false);
+    if (off === (await getSettings()).browserPasswordsOff) return;
+    await saveSettings({ browserPasswordsOff: off, ...(off ? { browserFillHint: false } : {}) });
   }
 
   async function saveSettings(changes: Partial<Settings>): Promise<Settings> {
@@ -803,6 +884,8 @@ export default defineBackground(() => {
   async function handle(request: Request, caller: Caller, toolbarPopup: boolean): Promise<unknown> {
     // who may ask what: see ACCESS
     if (!mayAsk(caller, request.type)) throw new Error("not allowed");
+    // Apple's sign-in form on icloud.com: its one question
+    if (caller.kind === "icloud-sign-in") return isICloudTab(caller.tabId);
     if (caller.kind === "content-script") {
       if (request.type === "autofill-status")
         return autofillStatus(caller, request.kind, request.unsure, request.signIn);
@@ -907,6 +990,14 @@ export default defineBackground(() => {
         await syncStrongbox();
         return setup;
       }
+      case "add-strongbox-databases": {
+        const ids = request.accounts.flatMap((id) =>
+          id.startsWith("strongbox-") ? [id.slice("strongbox-".length)] : [],
+        );
+        await strongbox.add(ids);
+        await syncStrongbox();
+        return strongbox.setup();
+      }
       case "unlock-in-app": {
         const { unlock } = accounts.get(request.account);
         if (unlock.kind !== "in-app") throw new Error(t("error_no_app_unlock"));
@@ -950,7 +1041,7 @@ export default defineBackground(() => {
       }
       case "sign-in-credential": {
         const target = await signInTarget(caller, request.for);
-        if (!target) throw new Error("that login is no longer saved");
+        if (!target) throw new Error(t("error_login_gone"));
         return accounts.signInCredential(target.site, request.ref, target.tab, target.except);
       }
       case "sign-in-codes": {
@@ -960,11 +1051,12 @@ export default defineBackground(() => {
       case "sign-in-code": {
         const target = await signInTarget(caller, request.for);
         const code = target && (await accounts.signInCode(target.site, request.ref, target.tab, target.except));
-        if (!code) throw new Error("that verification code is no longer saved");
+        if (!code) throw new Error(t("error_code_gone"));
         return { code };
       }
       case "remove-account":
         await accounts.remove(request.account);
+        await lastUsed.forget(request.account).catch(() => {});
         {
           // its kinds go back to the first account in order, which the save card names
           const settings = await getSettings();
@@ -1000,7 +1092,7 @@ export default defineBackground(() => {
       }
       case "allow-insecure-host": {
         const host = allowableHost((await browser.tabs.get(request.tabId)).url);
-        if (!host) throw new Error("this page can't be filled");
+        if (!host) throw new Error(t("menu_couldnt_fill"));
         return insecureHosts.allow(host);
       }
       case "stop-insecure-host": {
@@ -1025,7 +1117,7 @@ export default defineBackground(() => {
         if (!url || url.hostname !== request.hostname) return { result: "origin-mismatch" };
         if (login.thisSite) return { result: await fillFromPopup(tabId, login.ref) };
         const unlink = memory.link(tabId, url.hostname, login);
-        const result = await fillFromPopup(tabId, login.ref).catch((error: unknown) => {
+        const result = await fillFromPopup(tabId, login.ref, true).catch((error: unknown) => {
           unlink();
           throw error;
         });
@@ -1086,7 +1178,7 @@ export default defineBackground(() => {
         )) as boolean;
         if (!visible) return { result: "menu-hidden" };
         const url = await tabUrl(tabId);
-        if (!url || isInsecure(url)) throw new Error("this page can't be filled");
+        if (!url || isInsecure(url)) throw new Error(t("menu_couldnt_fill"));
         const card = await accounts.card(request.ref, { tabId });
         memory.cardFilled(tabId, parseRef(request.ref).account);
         const reply = (await relay(tabId, {
@@ -1252,10 +1344,9 @@ export default defineBackground(() => {
       case "use-hide-my-email": {
         const tabId = tabOf(caller);
         const url = await tabUrl(tabId);
-        if (!url) throw new Error("this page can't be filled");
+        if (!url) throw new Error(t("menu_couldnt_fill"));
         let email = request.address;
         if (request.reserve) email = await aliases.reserve(request.address, url.hostname);
-        else aliases.used(email, url.hostname);
         const reply = (await relay(tabId, {
           type: "menu-fill-email",
           nonce: request.nonce,
@@ -1264,10 +1355,22 @@ export default defineBackground(() => {
         })) as { result: string } | undefined;
         return { result: reply?.result ?? "no-fields" };
       }
+      case "create-hide-my-email": {
+        const tabId = tabOf(caller);
+        const url = await tabUrl(tabId);
+        if (!url) throw new Error(t("menu_couldnt_fill"));
+        if (!(await getSettings()).hideMyEmail) throw new Error(t("error_hme_turn_on"));
+        const address = await companion.createHideMyEmail(url.hostname);
+        // first: it exists now, whatever became of the page while the sheet was open
+        await aliases.created(address, url.hostname);
+        const fill = { type: "menu-fill-email", nonce: request.nonce, origin: url.origin, email: address } as const;
+        const reply = (await relay(tabId, fill).catch(() => undefined)) as { result: string } | undefined;
+        return { result: reply?.result ?? "no-fields", address };
+      }
       case "fill-email": {
         const tabId = tabOf(caller);
         const url = await tabUrl(tabId);
-        if (!url) throw new Error("this page can't be filled");
+        if (!url) throw new Error(t("menu_couldnt_fill"));
         const fill = {
           type: "menu-fill-email",
           nonce: request.nonce,
@@ -1294,6 +1397,12 @@ export default defineBackground(() => {
         // our own page about the app, which links to its download
         await browser.tabs.create({ url: browser.runtime.getURL("/companion.html") });
         return null;
+      case "open-browser-passwords":
+        await openSetupPage("#browser-passwords");
+        return null;
+      case "browser-passwords-changed":
+        await syncBrowserPasswords();
+        return null;
       case "open-setup-page":
         await openSetupPage();
         return null;
@@ -1303,26 +1412,58 @@ export default defineBackground(() => {
       case "open-icloud-plus":
         await browser.tabs.create({ url: "https://www.apple.com/icloud/" });
         return null;
+      case "icloud-signed-out":
+        return (await getSettings()).hideMyEmail && (await aliases.signedOut());
       case "open-icloud":
-        await browser.tabs.create({ url: "https://www.icloud.com/" });
+        openingICloud = openICloud();
+        await openingICloud;
         return null;
     }
   }
 
-  /** Fills a login into the tab's page and its own-origin frames, from the popup. */
-  async function fillFromPopup(tabId: number, ref: string): Promise<string> {
+  /**
+   * Fills a login into the tab's page and its own-origin frames, from the popup, then into a sign-in
+   * frame on another host of the page's site (see isSameSiteFrame), which the inline menu already
+   * fills: a bank's form served from its login host inside its portal. A login the user chose for
+   * another site on purpose (`deliberate`) also fills a frame of any other site right inside the page:
+   * a portal that shows another site's sign-in.
+   */
+  async function fillFromPopup(tabId: number, ref: string, deliberate = false): Promise<string> {
     const frames = await pageFrames(tabId);
     return fillLogin(tabId, ref, async (origin, username, password) => {
-      for (const frameId of frames) {
+      const attempts = [
+        ...frames.map((frameId) => ({ frameId, expected: origin })),
+        // looked up again at each step: the page may have moved on since the login was chosen
+        ...(await sameSiteFrames(tabId, deliberate)).map(({ frameId, origin: expected }) => ({ frameId, expected })),
+      ];
+      for (const { frameId, expected } of attempts) {
         const [injection] = await browser.scripting.executeScript({
           target: { tabId, frameIds: [frameId] },
           func: fillCredentials,
-          args: [origin, username, password],
+          args: [expected, username, password],
         });
         const filled = String(injection?.result ?? "no-fields");
         if (filled !== "no-fields") return filled;
       }
       return "no-fields";
+    });
+  }
+
+  /**
+   * The tab's sign-in frames on another host of the page's site, with each one's origin: HTTPS, right
+   * inside the page (directFrameOrigin), the same site by the page's real address (isSameSiteFrame).
+   * With `anySite`, those of other sites too. The fill checks the frame's origin again from inside it.
+   */
+  async function sameSiteFrames(tabId: number, anySite = false): Promise<{ frameId: number; origin: string }[]> {
+    const tab = await browser.tabs.get(tabId);
+    const page = fillableUrl(tab.url);
+    const frames = await browser.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: directFrameOrigin,
+    });
+    return frames.flatMap(({ frameId, result }) => {
+      if (frameId === 0 || typeof result !== "string" || !page || result === page.origin) return [];
+      return anySite || isSameSiteFrame(result, tab.url) ? [{ frameId, origin: result }] : [];
     });
   }
 
@@ -1350,24 +1491,35 @@ export default defineBackground(() => {
     fill: (origin: string, username: string, password: string | null) => Promise<string>,
   ): Promise<string> {
     const url = await tabUrl(tabId);
-    if (!url) throw new Error("this page can't be filled");
+    if (!url) throw new Error(t("menu_couldnt_fill"));
     const linked = memory.linkedLogin(tabId, url.hostname);
-    const { username } = linked?.ref === ref ? linked : await accounts.login(url, ref);
+    const isLinked = linked?.ref === ref;
+    const { username } = isLinked ? linked : await accounts.login(url, ref);
+    // listed first on the site next time; a login of another site linked to the tab isn't the site's
+    const used = (hostname: string) => {
+      if (!isLinked) void lastUsed.used(hostname, parseRef(ref).account, ref).catch(() => {});
+    };
     const result = await fill(url.origin, username, null);
-    if (result === "filled") memory.loginChosen(tabId, url.hostname, username, ref);
+    if (result === "filled") {
+      memory.loginChosen(tabId, url.hostname, username, ref);
+      used(url.hostname);
+    }
     if (result !== "needs-password") return result;
     // the tab may have moved on meanwhile: the password is for the site it's on now, and only fills there
     const { url: now, credential } = await credentialFor(tabId, ref);
     const filled = await fill(now.origin, username, credential.password);
     // signed in: no reset to save for, but maybe a verification code to fill next
-    if (filled === "filled") memory.signedInWith(tabId, now.hostname, username);
+    if (filled === "filled") {
+      memory.signedInWith(tabId, now.hostname, username);
+      used(now.hostname);
+    }
     return filled;
   }
 
   /** The login's password, for the site the tab is on now: its own login, or the one linked to the tab. */
   async function credentialFor(tabId: number, ref: string) {
     const url = await tabUrl(tabId);
-    if (!url) throw new Error("this page can't be filled");
+    if (!url) throw new Error(t("menu_couldnt_fill"));
     const credential =
       memory.linkedLogin(tabId, url.hostname)?.ref === ref
         ? await accounts.foundCredential(ref, { tabId })
@@ -1427,7 +1579,12 @@ export default defineBackground(() => {
 });
 
 /** What the content script sends its menu straight (see MenuMessage); Firefox relays it (see tellMenus). */
-const CONTENT_TO_MENU: ReadonlySet<string> = new Set(["menu-filter", "menu-typing", "menu-placement"]);
+const CONTENT_TO_MENU: ReadonlySet<string> = new Set([
+  "menu-filter",
+  "menu-typing",
+  "menu-placement",
+  "menu-browser-filled",
+]);
 
 function hostnameOf(url: string): string | undefined {
   try {

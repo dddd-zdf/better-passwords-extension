@@ -73,6 +73,8 @@ export default defineConfig({
       "**/playwright-report/**",
     ],
   },
+  // Firefox too, where it lets the user choose which sites the extension may access (#69)
+  manifestVersion: 3,
   manifest: ({ browser }) => {
     const isWindowsPairingFork = windowsPairingFork && browser === "chrome";
     return {
@@ -96,7 +98,8 @@ export default defineConfig({
         // while Hide My Email is on, sets icloud.com's Origin on our own requests to iCloud
         "declarativeNetRequestWithHostAccess",
         // Chromium: clears a copied password from the clipboard, from an offscreen document
-        // (src/clipboard.ts). Neither shows a warning when installing.
+        // (src/clipboard.ts). clipboardWrite shows a warning ("Modify data you copy and paste"), so
+        // adding it in 2.4.0 disabled the extension on update until the user accepted it (#64).
         ...(browser === "firefox" ? [] : ["offscreen", "clipboardWrite"]),
         // Chromium: an open lock on the toolbar icon on local http sign-in pages, checked by the
         // browser without running there (src/background/toolbar-hint.ts). No warning when installing.
@@ -104,12 +107,11 @@ export default defineConfig({
       ],
       // the inline menu reads the page's URL and runs on login pages
       host_permissions: FILL_MATCHES,
-      // a self-hosted Bitwarden server on plain http, asked for (that server only) when signing in;
-      // Firefox's build is MV2, which lists hosts with the other permissions
-      ...(browser === "firefox"
-        ? // clipboardWrite: clears a copied password, asked for on the first copy (src/clipboard.ts)
-          { optional_permissions: ["http://*/*", "clipboardWrite"] }
-        : { optional_host_permissions: ["http://*/*"] }),
+      // a self-hosted Bitwarden server on plain http, asked for (that server only) when signing in
+      optional_host_permissions: ["http://*/*"],
+      // privacy: turns the browser's own password manager off, asked for then (src/browser-passwords.ts).
+      // Firefox's clipboardWrite: clears a copied password, asked for on the first copy (src/clipboard.ts)
+      optional_permissions: ["privacy", ...(browser === "firefox" ? ["clipboardWrite"] : [])],
       // Chromium: reachable only at a per-session URL, so pages can't load (or probe for) the menu
       web_accessible_resources: [
         {
@@ -123,7 +125,7 @@ export default defineConfig({
       ],
       action: { default_title: DISPLAY_NAME },
       // Extension pages and the worker load only our own code: no remote, inline or eval'd scripts.
-      content_security_policy: browser === "firefox" ? EXTENSION_CSP : { extension_pages: EXTENSION_CSP },
+      content_security_policy: { extension_pages: EXTENSION_CSP },
       ...(browser === "firefox"
         ? {
             browser_specific_settings: {

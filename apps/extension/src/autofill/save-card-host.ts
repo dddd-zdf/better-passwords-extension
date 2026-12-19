@@ -13,6 +13,8 @@ import { showInTopLayer, topLayerSpotForPage } from "./top-layer.ts";
 
 const WIDTH = 340;
 const MARGIN = 12;
+/** The tallest a card gets: one listing all accounts, which scrolls past four (see save/style.css). */
+const MAX_HEIGHT = 460;
 /** How often an open card checks whether the page's modal dialog changed. */
 const HOLDER_CHECK_MS = 250;
 
@@ -39,8 +41,12 @@ export class SaveCardHost {
     return typeof nonce === "string" && nonce.length > 0 && nonce === this.#nonce;
   }
 
-  /** `nonce` comes from the background, which answers the card only with it. */
+  /**
+   * `nonce` comes from the background, which answers the card only with it. Already showing it:
+   * nothing to do (the background shows a card again on each page it follows to, see SaveCards).
+   */
   open(nonce: string): void {
+    if (this.isCurrent(nonce) && this.#host.isConnected) return;
     this.#nonce = nonce;
     this.#place(nonce);
     clearInterval(this.#holderCheck);
@@ -79,7 +85,7 @@ export class SaveCardHost {
   }
 
   resize(nonce: string, height: number): void {
-    if (this.isCurrent(nonce)) this.#style(Math.min(Math.max(height, 40), 240));
+    if (this.isCurrent(nonce)) this.#style(Math.min(Math.max(height, 40), MAX_HEIGHT));
   }
 
   close(nonce?: string): void {
@@ -102,6 +108,7 @@ export class SaveCardHost {
       width: `${WIDTH}px`,
       "max-width": `calc(100vw - ${2 * MARGIN}px)`,
       height: `${height}px`,
+      "max-height": `calc(100vh - ${2 * MARGIN}px)`,
       visibility: height > 0 ? "visible" : "hidden",
     };
     for (const [key, value] of Object.entries(style)) this.#host.style.setProperty(key, value, "important");

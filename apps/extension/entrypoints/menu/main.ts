@@ -7,6 +7,7 @@ import {
   sourceAccounts as accountsOf,
   emailOffer,
   type Login,
+  lastUsedMark,
   loginGroups,
   loginsFor,
 } from "@/src/menu/suggestions.ts";
@@ -31,6 +32,7 @@ import {
   PASSKEY,
   PAYMENT_CARD,
   PERSON,
+  PLUS,
   REFRESH,
   TIMER,
   WARNING,
@@ -65,6 +67,8 @@ const withLogins = params.get("logins") === "1";
 const weaker = params.get("weaker") === "1";
 /** The browser's passkey list is hidden on the field: offer to show it (see passkeyRow). */
 let hiddenPasskeys = params.get("passkeys") === "1";
+/** The browser's own password manager filled the form too: offer to turn it off (see browserFillLine). */
+let browserFilled = params.get("browserFilled") === "1";
 /**
  * Opened on focus alone (autofocus, Tab): with nothing saved for the site, the menu stays hidden
  * until the user clicks the field or presses ↓. Over once anything has been shown.
@@ -194,6 +198,21 @@ function row(
   return button;
 }
 
+/**
+ * Marks a row's username, address or card number as data: it reads in its own direction (a phone
+ * number left to right, also in Arabic) and stays on one line.
+ */
+function asData(button: HTMLButtonElement, part: "title" | "detail" = "title"): HTMLButtonElement {
+  button.querySelector(`.${part}`)?.setAttribute("dir", "auto");
+  return button;
+}
+
+/** "Last used", quietly at the end of the login's row, when it's the one last filled on the site. */
+function withLastUsed(button: HTMLButtonElement, isLastUsed: boolean): HTMLButtonElement {
+  if (isLastUsed) button.append(h("span", { class: "last-used", textContent: t("last_used") }));
+  return button;
+}
+
 function message(text: string, isError = false) {
   return h("div", { class: isError ? "message error" : "message", textContent: text });
 }
@@ -202,7 +221,7 @@ function message(text: string, isError = false) {
 let view: "unlocked" | "locked" | "other" = "other";
 
 // the logins shown, so typing in the field can narrow them down without asking again
-let loginsView: { logins: Login[]; hostname: string; chosen?: string; error?: string } | undefined;
+let loginsView: { logins: Login[]; hostname: string; chosen?: string; lastUsed?: string; error?: string } | undefined;
 /** Whether the logins listed come with rows to unlock the accounts still locked (theirs aren't listed). */
 let offeredUnlock = false;
 /** What the user typed into the username field: only logins starting with it are listed. */
@@ -229,7 +248,7 @@ async function showLogins(error?: string) {
     const draw = () => {
       const rows = passkeyChoiceRows();
       if (rows.length === 0) return hide();
-      render(...rows, error ? message(error, true) : null, footer(belowRows(query.trim())));
+      render(...rows, error ? message(error, true) : null, footer([...belowRows(query.trim()), browserFillLine()]));
       redraw = draw;
       listingLogins = true;
     };
@@ -239,7 +258,14 @@ async function showLogins(error?: string) {
     loginsView = undefined;
     if (orGenerate) return showGenerate();
     const draw = () => {
-      render(message(noneSaved(result.hostname)), ...lockedRows(), ...openAppRows(true), passkeyRow(), insecureRow());
+      render(
+        message(noneSaved(result.hostname)),
+        ...lockedRows(),
+        ...openAppRows(true),
+        passkeyRow(),
+        insecureRow(),
+        footer([browserFillLine()]),
+      );
       redraw = draw;
       listingLogins = true;
     };
@@ -255,6 +281,7 @@ async function showLogins(error?: string) {
     logins: result.logins,
     hostname: result.hostname ?? "",
     ...(result.chosen !== undefined ? { chosen: result.chosen } : {}),
+    ...(result.lastUsed !== undefined ? { lastUsed: result.lastUsed } : {}),
     ...(error ? { error } : {}),
   };
   renderLogins();
@@ -262,24 +289,28 @@ async function showLogins(error?: string) {
 
 function renderLogins() {
   if (!loginsView) return;
-  const { logins, hostname, chosen, error } = loginsView;
+  const { logins, hostname, chosen, lastUsed, error } = loginsView;
   const prefix = query.trim();
   const left = loginsFor(logins, query, { onPasswordField, chosen, showOthers });
   // nothing starts with what's typed (a new username, probably)
   if (!left) return hide();
   const { shown, others } = left;
   const sources = sourceAccounts(logins);
+  const mark = lastUsedMark(shown, lastUsed);
   render(
     ...passkeyChoiceRows(),
     ...loginRows(
       shown,
       { hostname, collapse: !prefix, redraw: renderLogins, ...(chosen !== undefined ? { chosen } : {}) },
       ({ ref, username, account }, site) =>
-        row(KEY, username || t("no_username"), site, () => void fill(ref), "detail", sources.get(account)),
+        withLastUsed(
+          asData(row(KEY, username || t("no_username"), site, () => void fill(ref), "detail", sources.get(account))),
+          ref === mark,
+        ),
     ),
     others > 0 ? othersRow(others, renderLogins) : null,
     error ? message(error, true) : null,
-    footer(belowRows(prefix)),
+    footer([...belowRows(prefix), browserFillLine()]),
   );
   redraw = renderLogins;
   listingLogins = true;
@@ -298,13 +329,15 @@ function passkeyChoiceRows(): HTMLButtonElement[] {
   return ourPasskeys
     .filter((passkey) => !prefix || passkey.username.toLowerCase().startsWith(prefix))
     .map((passkey) =>
-      row(
-        PASSKEY,
-        passkey.username || t("no_username"),
-        t("menu_passkey_detail"),
-        () => void usePasskey(passkey.ref),
-        "detail",
-        accountViews.find((a) => a.id === passkey.account),
+      asData(
+        row(
+          PASSKEY,
+          passkey.username || t("no_username"),
+          t("menu_passkey_detail"),
+          () => void usePasskey(passkey.ref),
+          "detail",
+          accountViews.find((a) => a.id === passkey.account),
+        ),
       ),
     );
 }
@@ -345,7 +378,8 @@ function sourceAccounts(logins: { account: string }[]): Map<string, AccountView>
  * What's below a list (unlocking another account, opening an app), under a line, pinned to the
  * bottom of a list long enough to scroll, so it's never 20 logins away. Nothing: no line either.
  */
-function footer(rows: Node[]): HTMLElement | null {
+function footer(items: (Node | null)[]): HTMLElement | null {
+  const rows = items.filter((item): item is Node => item !== null);
   if (rows.length === 0) return null;
   return h("div", { class: "menu-footer" }, h("hr", { class: "separator" }), ...rows);
 }
@@ -486,7 +520,12 @@ async function showCards(error?: string) {
   // gone since the menu was asked for (deleted in a sync, say): nothing to offer
   if (cards.length === 0) return error ? render(message(error, true)) : close();
   render(
-    ...cards.map((card) => row(PAYMENT_CARD, cardTitle(card), cardDetail(card), () => void fillCard(card.ref))),
+    ...cards.map((card) =>
+      asData(
+        row(PAYMENT_CARD, cardTitle(card), cardDetail(card), () => void fillCard(card.ref)),
+        "detail",
+      ),
+    ),
     error ? message(error, true) : null,
     footer(openAppRows(false)),
   );
@@ -558,12 +597,20 @@ browser.runtime.onMessage.addListener((request: MenuMessage, sender) => {
     hiddenPasskeys = true;
     redraw?.();
   }
+  // the browser filled the form after the menu opened (the user picked one of its passwords)
+  if (request.type === "menu-browser-filled" && nonce && request.nonce === nonce && !browserFilled) {
+    browserFilled = true;
+    redraw?.();
+  }
   // unlocked or locked elsewhere, like the popup
   if (request.type === "accounts-changed") void accountsChanged(request.unlocked);
   // a sync brought logins added elsewhere (Bitwarden's web vault, say): list them again
   if (request.type === "logins-changed" && listingLogins) void (mode === "email" ? showEmail() : showLogins());
   // Hide My Email was turned on in the popup, or the user said no there: show what's offered now
-  if (request.type === "hide-my-email-changed" && mode === "email") void showEmail();
+  if (request.type === "hide-my-email-changed" && awaitingConsent) {
+    awaitingConsent = false;
+    void showEmail(justTurnedOn);
+  }
   // a sync brought cards added (or removed) elsewhere: list them again, unless one is being filled
   if (request.type === "cards-changed" && kind === "card" && view === "unlocked" && !fillingCard) void showCards();
   // a new code arrived (by SMS, say): list them again, unless one is being filled
@@ -654,7 +701,7 @@ async function useGenerated(style: "strong" | "alphanumeric") {
     const { result } = await send({ type: "use-generated-password", nonce, style });
     // when filled, the content script closes the menu
     if (result === "filled") return;
-    await showGenerate(result === "menu-hidden" ? t("menu_hidden_nothing_filled_in") : t("menu_couldnt_fill_in"));
+    await showGenerate(fillError(result));
   } catch (e) {
     await showGenerate(messageOf(e));
   }
@@ -692,7 +739,7 @@ async function whileAsking<T>(request: Promise<T>): Promise<T> {
   }
 }
 
-async function showEmail() {
+async function showEmail(then: (suggestions: EmailSuggestions) => unknown = renderEmail) {
   // asking iCloud can take a second or two: show that something is happening, unless it's quick
   // (a wait, not an answer: the menu stays as quiet as it was)
   const loading = setTimeout(() => {
@@ -706,7 +753,8 @@ async function showEmail() {
       send({ type: "get-status" }).catch(() => undefined),
     ]);
     touchId = touchIdFor(status?.accounts);
-    renderEmail(suggestions);
+    clearTimeout(loading);
+    await then(suggestions);
   } catch (e) {
     render(message(messageOf(e), true));
   } finally {
@@ -731,11 +779,13 @@ function loadingRow(svgPath: string, title: string): HTMLElement {
 }
 
 // the menu's last answer, so one part can be redrawn without asking again
+/** Apple's sheet was closed without an address since this menu opened. */
+let sheetClosed = false;
 let lastSuggestions: EmailSuggestions = { hideMyEmail: { state: "off" }, contacts: { state: "off" } };
 
 function renderEmail(suggestions: EmailSuggestions, error?: string) {
   lastSuggestions = suggestions;
-  const offer = emailOffer(suggestions, query);
+  const offer = emailOffer(suggestions, query, sheetClosed);
   const { typing } = offer;
   const { logins } = suggestions;
 
@@ -744,12 +794,25 @@ function renderEmail(suggestions: EmailSuggestions, error?: string) {
   const saved: Node[] = [];
   if (offer.logins) {
     const sources = sourceAccounts(offer.logins.logins);
+    const mark = lastUsedMark(offer.logins.logins, logins?.state === "ready" ? logins.lastUsed : undefined);
     saved.push(
       ...loginRows(
         offer.logins.logins,
         { hostname: offer.logins.hostname, collapse: !typing, redraw: () => renderEmail(suggestions, error) },
         ({ ref, username, account }, site) =>
-          row(KEY, username || t("no_username"), site, () => void fillSavedLogin(ref), "detail", sources.get(account)),
+          withLastUsed(
+            asData(
+              row(
+                KEY,
+                username || t("no_username"),
+                site,
+                () => void fillSavedLogin(ref),
+                "detail",
+                sources.get(account),
+              ),
+            ),
+            ref === mark,
+          ),
       ),
     );
     // accounts still locked: their logins aren't among these
@@ -764,33 +827,26 @@ function renderEmail(suggestions: EmailSuggestions, error?: string) {
   else if (contacts === "needs-contacts") own.push(message(t("menu_allow_contacts")));
   else if (contacts) {
     for (const email of contacts.emails) {
-      own.push(row(PERSON, email, t("menu_from_contact_card"), () => void fillOwnEmail(email)));
+      own.push(asData(row(PERSON, email, t("menu_from_contact_card"), () => void fillOwnEmail(email))));
     }
   }
 
   const rows: Node[] = [];
   if (hme === "hint") rows.push(hintRow());
-  else if (hme === "create") {
-    rows.push(row(ENVELOPE, t("menu_hme_create"), t("menu_hme_create_detail"), () => void showProposal()));
-  } else if (hme === "signed-out") {
-    rows.push(
-      row(ENVELOPE, t("menu_hme_sign_in"), t("menu_hme_sign_in_detail"), async () => {
-        await send({ type: "open-icloud" }).catch(() => {});
-        close();
-      }),
-    );
-  } else if (hme === "needs-icloud-plus") {
+  else if (hme === "needs-icloud-plus") {
     rows.push(
       row(ENVELOPE, t("menu_hme_needs_plus"), t("menu_learn_icloud_plus"), async () => {
         await send({ type: "open-icloud-plus" }).catch(() => {});
         close();
       }),
     );
-  } else if (hme && "error" in hme) {
-    rows.push(message(hme.error, true));
   } else if (hme) {
-    const { address } = hme;
-    rows.push(row(ENVELOPE, address, t("menu_hme_for_site"), () => void useAddress(address, false)));
+    for (const address of hme.addresses) {
+      rows.push(asData(row(ENVELOPE, address, t("menu_hme_for_site"), () => void useAddress(address, false))));
+    }
+    if (hme.create) rows.push(createRow(hme.another === true, CREATE[hme.create]));
+    if (hme.signIn) rows.push(signInRow(hme.signIn));
+    if (hme.suggestApp) rows.push(companionHintRow(t("menu_hme_without_sign_in"), ENVELOPE));
   }
   if (error) rows.push(message(error, true));
   // while typing, the addresses it starts come first (nearest the field, first on ↓), Hide My Email after
@@ -806,12 +862,12 @@ function renderEmail(suggestions: EmailSuggestions, error?: string) {
   if (all.length === 0 && passkeys.length === 0) {
     if (logins?.state !== "ready") return typing ? hide() : close();
     if (typing || quiet) return hide();
-    render(message(noneSaved(logins.hostname)), ...openAppRows(true));
+    render(message(noneSaved(logins.hostname)), ...openAppRows(true), footer([browserFillLine()]));
     redraw = () => renderEmail(suggestions, error);
     listingLogins = true;
     return;
   }
-  render(...all, ...(all.length === 0 ? passkeys.slice(1) : passkeys));
+  render(...all, ...(all.length === 0 ? passkeys.slice(1) : passkeys), footer([browserFillLine()]));
   redraw = () => renderEmail(suggestions, error);
   listingLogins = logins?.state === "ready";
 }
@@ -834,12 +890,12 @@ function dismissible(hint: HTMLButtonElement, label: string, onDismiss: () => Pr
 }
 
 /** Advertises the companion app, which lets the menu suggest the emails on the user's contact card. */
-function companionHintRow(): HTMLButtonElement {
-  const hint = row(PERSON, t("menu_suggest_emails"), t("menu_suggest_emails_detail"), async () => {
+function companionHintRow(title = t("menu_suggest_emails"), glyph = PERSON): HTMLButtonElement {
+  const hint = row(glyph, title, t("menu_suggest_emails_detail"), async () => {
     await send({ type: "open-companion-page" }).catch(() => {});
     close();
   });
-  return dismissible(hint, t("menu_dont_suggest_app"), () => send({ type: "dismiss-companion-emails-hint" }));
+  return dismissible(hint, t("pitch_dont_suggest"), () => send({ type: "dismiss-companion-emails-hint" }));
 }
 
 async function fillOwnEmail(email: string) {
@@ -864,7 +920,7 @@ async function fillSavedLogin(ref: string) {
 }
 
 function fillError(result: string): string {
-  return result === "menu-hidden" ? t("menu_hidden_nothing_filled_in") : t("menu_couldnt_fill_in");
+  return result === "menu-hidden" ? t("menu_hidden_nothing_filled") : t("menu_couldnt_fill");
 }
 
 /** Advertises Hide My Email until the user turns it on, or dismisses it for good with the ✕. */
@@ -873,19 +929,78 @@ function hintRow(): HTMLButtonElement {
   return dismissible(hint, t("menu_dont_suggest_hme"), () => send({ type: "dismiss-hide-my-email-hint" }));
 }
 
+/** Firefox: the popup is asking, and the background says once when there's an answer, or twice. */
+let awaitingConsent = false;
+
 async function enableHideMyEmail() {
   render(message(t("menu_turning_on_hme")));
   try {
     const result = await whileAsking(send({ type: "enable-hide-my-email", nonce }));
     // Firefox: the popup asks for its permission, and the background says when it's done
     if ("asking" in result) {
+      awaitingConsent = true;
       render(message(t("menu_continue_in_window")));
       return;
     }
     const { logins } = lastSuggestions;
-    renderEmail({ ...result, ...(logins ? { logins } : {}) });
+    await justTurnedOn({ ...result, ...(logins ? { logins } : {}) });
   } catch (e) {
     render(message(messageOf(e), true));
+  }
+}
+
+/** Just turned on to get an address: on to making one, unless the site has one or it takes signing in. */
+async function justTurnedOn(suggestions: EmailSuggestions) {
+  lastSuggestions = suggestions;
+  const { hideMyEmail: hme } = emailOffer(suggestions, "");
+  if (typeof hme === "object" && hme.create && !hme.another) return CREATE[hme.create]();
+  renderEmail(suggestions);
+}
+
+/** Creates an address with `create`. For a site that has one, that's the second choice, and says so. */
+function createRow(another: boolean, create: () => Promise<void>): HTMLButtonElement {
+  return another
+    ? row(PLUS, t("menu_hme_create_another"), "", () => void create())
+    : row(ENVELOPE, t("menu_hme_create"), t("menu_hme_create_detail"), () => void create());
+}
+
+/** The ways to make an address: which one is ours to know, so the row never says. */
+const CREATE = { menu: showProposal, sheet: createInSheet };
+
+function signInRow(why: "needed" | "needed-lasting" | "instead"): HTMLButtonElement {
+  const detail = {
+    needed: t("menu_hme_sign_in_detail"),
+    "needed-lasting": t("menu_hme_keep_tip"),
+    instead: t("menu_hme_sign_in_existing"),
+  }[why];
+  return row(ENVELOPE, t("menu_hme_sign_in"), detail, async () => {
+    await send({ type: "open-icloud" }).catch(() => {});
+    close();
+  });
+}
+
+/** What the menu offered, with an address that's the site's now, whether or not it could be filled in. */
+function withAddress(address: string): EmailSuggestions {
+  const { hideMyEmail: hme } = lastSuggestions;
+  if (hme.state !== "ready" && hme.state !== "signed-out" && hme.state !== "error") return lastSuggestions;
+  const { addresses = [] } = hme;
+  if (addresses.includes(address)) return lastSuggestions;
+  return { ...lastSuggestions, hideMyEmail: { ...hme, addresses: [address, ...addresses] } };
+}
+
+/** Apple's Hide My Email sheet, over the browser: the menu waits for what the user does there. */
+async function createInSheet() {
+  render(message(t("menu_continue_in_window")));
+  try {
+    const { result, address } = await whileAsking(send({ type: "create-hide-my-email", nonce }));
+    // when filled, the content script closes the menu
+    if (result === "filled") return;
+    renderEmail(withAddress(address), fillError(result));
+  } catch (e) {
+    const { code } = e as { code?: string };
+    // open for another page: nothing's wrong with it
+    if (code !== "busy") sheetClosed = true;
+    renderEmail(lastSuggestions, code === "cancelled" ? undefined : messageOf(e));
   }
 }
 
@@ -894,20 +1009,21 @@ async function showProposal() {
   try {
     const { address } = await whileAsking(send({ type: "generate-hide-my-email", nonce }));
     render(
-      row(ENVELOPE, address, t("menu_use_address"), () => void useAddress(address, true)),
+      asData(row(ENVELOPE, address, t("menu_use_address"), () => void useAddress(address, true))),
       row(REFRESH, t("menu_try_another"), "", () => void showProposal()),
     );
   } catch (e) {
-    renderEmail(...afterICloudError(e));
+    await afterICloudError(e);
   }
 }
 
 /** What the email menu shows after a Hide My Email call failed. */
-function afterICloudError(error: unknown): [EmailSuggestions, string?] {
-  if ((error as { code?: string }).code === "no-icloud-plus") {
-    return [{ ...lastSuggestions, hideMyEmail: { state: "needs-icloud-plus" } }];
-  }
-  return [{ ...lastSuggestions, hideMyEmail: { state: "ready" } }, messageOf(error)];
+async function afterICloudError(error: unknown) {
+  const { code } = error as { code?: string };
+  // the session ended since the menu opened: what's offered without one says it, no error needed
+  if (code === "signed-out") return showEmail();
+  if (code === "no-icloud-plus") renderEmail({ ...lastSuggestions, hideMyEmail: { state: "needs-icloud-plus" } });
+  else renderEmail(lastSuggestions, messageOf(error));
 }
 
 async function useAddress(address: string, reserve: boolean) {
@@ -916,10 +1032,10 @@ async function useAddress(address: string, reserve: boolean) {
     const { result } = await whileAsking(send({ type: "use-hide-my-email", nonce, address, reserve }));
     // when filled, the content script closes the menu
     if (result !== "filled") {
-      renderEmail({ ...lastSuggestions, hideMyEmail: { state: "ready", address } }, fillError(result));
+      renderEmail(withAddress(address), fillError(result));
     }
   } catch (e) {
-    renderEmail(...afterICloudError(e));
+    await afterICloudError(e);
   }
 }
 
@@ -982,9 +1098,7 @@ function openAppRows(withDetail: boolean): HTMLButtonElement[] {
 async function fill(ref: string) {
   try {
     const { result } = await send({ type: "fill-from-menu", nonce, ref });
-    if (result !== "filled") {
-      await showLogins(result === "menu-hidden" ? t("menu_hidden_nothing_filled") : t("menu_couldnt_fill"));
-    }
+    if (result !== "filled") await showLogins(fillError(result));
   } catch (e) {
     // chosen again (say, after dismissing Touch ID): that newer choice carries on
     if ((e as { code?: string }).code === "superseded") return;
@@ -997,7 +1111,8 @@ async function showLocked(error?: string) {
   const status = await send({ type: "get-status" }).catch(() => undefined);
   if (status) accountViews = status.accounts;
   touchId = touchIdFor(status?.accounts);
-  const draw = () => render(...unlockRows(), error ? message(error, true) : null, ...passkeyRows());
+  const draw = () =>
+    render(...unlockRows(), error ? message(error, true) : null, ...passkeyRows(), footer([browserFillLine()]));
   draw();
   redraw = draw;
 }
@@ -1031,6 +1146,37 @@ function passkeyRow(): HTMLButtonElement | null {
 function passkeyRows(): Node[] {
   const item = passkeyRow();
   return item ? [h("hr", { class: "separator" }), item] : [];
+}
+
+/**
+ * Last, when the browser's own password manager filled the form too: turning it off, which the setup
+ * page does (the browser asks for a permission, which this frame can't). Shown once: that or the ✕
+ * ends it for good.
+ */
+function browserFillLine(): HTMLElement | null {
+  if (!browserFilled) return null;
+  const turnOff = h("button", { class: "link", type: "button", textContent: t("bp_turn_off_manager") });
+  const dismiss = h("button", { class: "pitch-dismiss", type: "button", title: t("dont_show_again") }, icon(CANCEL));
+  dismiss.setAttribute("aria-label", t("bp_dont_offer"));
+  const line = h("div", { class: "pitch browser-fill" }, turnOff, dismiss);
+  const done = () => {
+    browserFilled = false;
+    line.remove();
+    void send({ type: "set-settings", settings: { browserFillHint: false } }).catch(() => {});
+  };
+  turnOff.addEventListener("click", (event) => {
+    if (!deliberate(event)) return;
+    done();
+    void send({ type: "open-browser-passwords" })
+      .catch(() => {})
+      .finally(close);
+  });
+  dismiss.addEventListener("click", (event) => {
+    if (!deliberate(event)) return;
+    done();
+    reportSize();
+  });
+  return line;
 }
 
 /** Whether the companion app can unlock with Touch ID (as of the last status asked for). */

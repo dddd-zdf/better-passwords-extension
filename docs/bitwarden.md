@@ -23,7 +23,7 @@ The address is made canonical before use (`selfHostedUrl`): `https://` when no s
 
 Every request carries `Bitwarden-Client-Name: browser`, `Bitwarden-Client-Version` and `Device-Type`. The token endpoint is rate-limited (about 10 requests a minute).
 
-**CORS:** the servers' preflight answers extension origins with `Access-Control-Allow-Origin: null`. The background worker gets around this with the extension's host permissions (`https://*/*`). Tested in a Chromium MV3 build: sign-in with two-step login, sync, unlock and fill all worked. *Firefox not tested yet.* An `http://` self-hosted server isn't covered by those, so the sign-in form asks for that one origin (`optional_host_permissions: http://*/*`, `optional_permissions` in Firefox's MV2 build) when the user signs in.
+**CORS:** the servers' preflight answers extension origins with `Access-Control-Allow-Origin: null`. The background worker gets around this with the extension's host permissions (`https://*/*`). Tested in a Chromium MV3 build: sign-in with two-step login, sync, unlock and fill all worked. *Firefox not tested yet.* An `http://` self-hosted server isn't covered by those (`optional_host_permissions: http://*/*`), and the user may take an https one away, so the sign-in form asks for the server's sites every time the user signs in ([site-access.md](site-access.md)).
 
 **CSP:** `connect-src` is `'self' https: http:`, since a self-hosted server can be anywhere. It used to list only iCloud and Bitwarden's cloud. That was defense in depth against injected code sending data out, but injected code can already do that other ways (opening a tab, a content script's request, the native host). What keeps other code out is `script-src 'self'`: no remote, inline or eval'd scripts.
 
@@ -61,6 +61,8 @@ A card is `type: 3`, with `card.cardholderName`, `card.brand`, `card.number`, `c
 A passkey is `login.fido2Credentials[0]` (a login holds one). Every field is an EncString but `creationDate`: `credentialId` (a UUID, the 16 bytes sites know; `b64.` and base64url for some imported ones), `keyType` "public-key", `keyAlgorithm` "ECDSA", `keyCurve` "P-256", `keyValue` (the private key, PKCS#8, base64url), `rpId`, `userHandle` (base64url), `userName`, `userDisplayName`, `rpName`, `counter` (decimal) and `discoverable` ("true"/"false"). Whether a vault has passkeys is known while locked, as the array is there either way. Bitwarden's AAGUID is `d548826e-79b4-db40-a3d8-11116f7e8349`, and its passkeys are backed up and synced (the BE and BS flags). Details of how we use them are in [passkeys.md](passkeys.md).
 
 ## Saving
+
+Every save also sends `encryptedFor`, the user's ID (`profile.id` in `/sync`), as Bitwarden's own clients do. bitwarden.com accepts a save without it, but Vaultwarden 1.37.4 and 1.37.5 answer 422 ("The request was well-formed but was unable to be followed due to semantic errors", #103).
 
 - **New login:** `POST {api}/ciphers` with `type: 1`, the encrypted `name` and `login` fields, and `organizationId`/`folderId` null.
 - **New passkey:** added to the site's login with that username if it has none (the whole cipher, with `lastKnownRevisionDate`, like a password), else a new login with no password. A counter above 0 is increased and saved this way before each sign-in.

@@ -53,19 +53,22 @@ async function offersFor({
     signedInAs: vi.fn<MenuOffersDeps["memory"]["signedInAs"]>(() => undefined),
     accountFor: vi.fn<MenuOffersDeps["memory"]["accountFor"]>(async () => undefined),
   };
+  const lastUsed = { lastOf: vi.fn<MenuOffersDeps["lastUsed"]["lastOf"]>(async () => undefined) };
   const deps = {
     accounts,
     memory,
+    lastUsed,
     settings: async () => ({ ...DEFAULT_SETTINGS, ...settings }),
     companion: {
       state: vi.fn(async () => companion),
       myEmails: vi.fn(async (): Promise<string[]> => ["me@example.com"]),
+      canCreateHideMyEmail: vi.fn(async () => false),
     },
-    aliases: { state: vi.fn(async () => ({ state: "ready", address: "kept@icloud.com" }) as const) },
+    aliases: { state: vi.fn(async () => ({ state: "ready" as const, addresses: ["kept@icloud.com"] })) },
     hideMyEmailConsent: async () => consent,
     tabUrl: async () => (tabUrl === null ? undefined : new URL(tabUrl)),
   } satisfies MenuOffersDeps;
-  return { offers: new MenuOffers(deps as unknown as MenuOffersDeps), account, deps, memory };
+  return { offers: new MenuOffers(deps as unknown as MenuOffersDeps), account, deps, memory, lastUsed };
 }
 
 const show = async (options: Options, kind: Parameters<MenuOffers["forField"]>[2], signIn = false) =>
@@ -233,11 +236,32 @@ describe("an email field", () => {
     const hint = await offersFor();
     expect((await hint.offers.emailSuggestions(TAB)).hideMyEmail).toEqual({ state: "hint" });
     const on = await offersFor({ settings: { hideMyEmail: true } });
-    expect((await on.offers.emailSuggestions(TAB)).hideMyEmail).toEqual({ state: "ready", address: "kept@icloud.com" });
+    expect((await on.offers.emailSuggestions(TAB)).hideMyEmail).toEqual({
+      state: "ready",
+      addresses: ["kept@icloud.com"],
+    });
     expect(on.deps.aliases.state).toHaveBeenCalledWith("example.com");
     // Firefox's permissions taken back: as if off
     const revoked = await offersFor({ settings: { hideMyEmail: true, hideMyEmailHint: false }, consent: false });
     expect((await revoked.offers.emailSuggestions(TAB)).hideMyEmail).toEqual({ state: "off" });
+  });
+
+  it("signed out of iCloud, offers Apple's sheet where the app can show it, and only then asks", async () => {
+    const { offers, deps } = await offersFor({ settings: { hideMyEmail: true } });
+    const state = vi.mocked(deps.aliases.state);
+    await offers.emailSuggestions(TAB);
+    expect(deps.companion.canCreateHideMyEmail).not.toHaveBeenCalled();
+    state.mockResolvedValue({ state: "signed-out", keepTip: true } as never);
+    expect((await offers.emailSuggestions(TAB)).hideMyEmail).toEqual({ state: "signed-out", keepTip: true });
+    deps.companion.canCreateHideMyEmail.mockResolvedValue(true);
+    expect((await offers.emailSuggestions(TAB)).hideMyEmail).toEqual({
+      state: "signed-out",
+      keepTip: true,
+      sheet: true,
+    });
+    // iCloud down isn't signed out, but the sheet doesn't need icloud.com either
+    state.mockResolvedValue({ state: "error" } as never);
+    expect((await offers.emailSuggestions(TAB)).hideMyEmail).toEqual({ state: "error", sheet: true });
   });
 
   it("says when the iCloud account has no iCloud+", async () => {
@@ -305,6 +329,37 @@ describe("the tab's logins", () => {
     expect(listed.logins.map((l) => l.username)).toEqual(["customer-42", "alice", "bob"]);
     expect(listed.linked).toBe(ref);
     expect(listed.logins[0]).not.toHaveProperty("thisSite");
+  });
+
+  it("list the one last filled on the site first, after one chosen on the previous step", async () => {
+    const vault3 = [...vault, { id: "c", hostname: "example.com", username: "carol", password: "pc" }];
+    const { offers, memory, lastUsed } = await offersFor({ vault: vault3 });
+    lastUsed.lastOf.mockResolvedValue(itemRef("apple", "c"));
+    const listed = await offers.logins(TAB);
+    expect(listed.logins.map((l) => l.username)).toEqual(["carol", "alice", "bob"]);
+    expect(listed.lastUsed).toBe(itemRef("apple", "c"));
+    expect(lastUsed.lastOf).toHaveBeenCalledWith(
+      "example.com",
+      vault3.map(({ id }) => itemRef("apple", id)),
+    );
+
+    memory.chosenLogin.mockReturnValue({ username: "bob", ref: itemRef("apple", "b") });
+    expect((await offers.logins(TAB)).logins.map((l) => l.username)).toEqual(["bob", "carol", "alice"]);
+  });
+
+  it("keep their order when none was filled here, or remembering fails", async () => {
+    const { offers, lastUsed } = await offersFor({ vault });
+    expect(await offers.logins(TAB)).not.toHaveProperty("lastUsed");
+    lastUsed.lastOf.mockRejectedValue(new Error("storage"));
+    expect((await offers.logins(TAB)).logins.map((l) => l.username)).toEqual(["alice", "bob"]);
+  });
+
+  it("put the one last filled first in an email field's list too", async () => {
+    const { offers, lastUsed } = await offersFor({ vault });
+    lastUsed.lastOf.mockResolvedValue(itemRef("apple", "b"));
+    const { logins } = await offers.emailSuggestions(TAB, true);
+    expect(logins).toMatchObject({ state: "ready", lastUsed: itemRef("apple", "b") });
+    expect(logins?.state === "ready" && logins.logins.map((l) => l.username)).toEqual(["bob", "alice"]);
   });
 
   it("are none on a page that can't be filled", async () => {

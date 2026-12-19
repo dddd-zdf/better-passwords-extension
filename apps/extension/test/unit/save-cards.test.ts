@@ -16,10 +16,11 @@ interface SetUp {
   accounts: MemoryAccount[];
   picked?: Partial<Record<SaveKind, string>>;
   loaded?: (tabId: number) => Promise<boolean>;
+  followMs?: number;
 }
 
 /** Save cards over real accounts (in memory), as the background runs them. */
-function setUp({ accounts, picked = {}, loaded = async () => true }: SetUp) {
+function setUp({ accounts, picked = {}, loaded = async () => true, followMs = 10_000 }: SetUp) {
   const told: { tabId: number; message: ContentMessage }[] = [];
   const never: string[] = [];
   const unlocks: string[] = [];
@@ -44,7 +45,7 @@ function setUp({ accounts, picked = {}, loaded = async () => true }: SetUp) {
         never.push(`${kind}:${site}`);
       },
     },
-    timing: { answerMs: 200, loadMs: 50, pollMs: 1, doneMs: 100 },
+    timing: { answerMs: 200, loadMs: 50, pollMs: 1, doneMs: 100, followMs },
   });
   const offer = (item: SaveItem, filledFrom?: string) =>
     offerSave(saving, item, { hostname, tab: { tabId: TAB }, prompt: cards.prompt(TAB), filledFrom });
@@ -56,7 +57,10 @@ function setUp({ accounts, picked = {}, loaded = async () => true }: SetUp) {
   };
   const closed = (nonce: string) => told.some((t) => t.message.type === "save-card-close" && t.message.nonce === nonce);
   const view = (nonce: string): SaveCardDetails["view"] => cards.details(TAB, nonce).view;
-  return { cards, told, never, unlocks, offer, shown, closed, view };
+  /** How many times the card `nonce` was shown on the page. */
+  const shows = (nonce: string) =>
+    told.filter((t) => t.message.type === "show-save-card" && t.message.nonce === nonce).length;
+  return { cards, told, never, unlocks, offer, shown, closed, view, shows };
 }
 
 function wallet(id: string, label: string, cards: MemoryCard[] = []) {
@@ -219,6 +223,21 @@ describe("SaveCards", () => {
     expect(told.some((t) => t.message.type === "save-card-refresh")).toBe(true);
   });
 
+  it("saves when the user answers just as another account changes, rather than dropping the answer", async () => {
+    const work = wallet("work", "Work");
+    const home = wallet("home", "Home");
+    await work.unlock.unlock("secret");
+    await home.unlock.unlock("secret");
+    const { cards, offer, shown, view } = setUp({ accounts: [work, home], picked: { card: "work" } });
+    const outcome = offer(card(NEW_CARD));
+    const nonce = await shown();
+    // the card works its plan out again (busy) as the click arrives
+    home.lock();
+    await cards.answer(TAB, nonce, save("work"));
+    expect(view(nonce)).toMatchObject({ phase: "done", result: "saved" });
+    expect(await outcome).toMatchObject({ status: "saved" });
+  });
+
   it("writes nothing to an account that locked as the user said save", async () => {
     const work = wallet("work", "Work");
     await work.unlock.unlock("secret");
@@ -282,6 +301,38 @@ describe("SaveCards", () => {
     expect(await shown()).not.toBe("");
   });
 
+  it("still asks about an update on a site the user said never to: never is for new items", async () => {
+    const work = new MemoryAccount("work", "Work", [{ id: "w", hostname, username: "alice", password: "old" }]);
+    await work.unlock.unlock("secret");
+    const { offer, shown, never, view } = setUp({ accounts: [work] });
+    never.push(`login:${hostname}`);
+    void offer({ kind: "login", login: { hostname, username: "alice", password: "new" } });
+    expect(view(await shown())).toMatchObject({ plan: { step: "update", to: { account: "work" } } });
+    // a new login there isn't
+    expect(await offer({ kind: "login", login: { hostname, username: "bob", password: "pw" } })).toEqual({
+      status: "not-saved",
+    });
+  });
+
+  it("leaves never to a provider that asks itself: it's neither offered nor kept for it", async () => {
+    const apple = new MemoryAccount("apple", "Apple", []);
+    Object.assign(apple.logins.saving, { asksFirst: true });
+    const { cards, offer, shown, never } = setUp({ accounts: [apple] });
+    never.push(`login:${hostname}`);
+    const login: SaveItem = { kind: "login", login: { hostname, username: "alice", password: "pw" } };
+    // locked: our card asks, though the site is on the list
+    const outcome = offer(login);
+    const nonce = await shown();
+    // a "never" sent anyway (the card shows none) only closes it
+    await cards.answer(TAB, nonce, { choice: "never" });
+    expect(await outcome).toEqual({ status: "not-saved" });
+    expect(never).toEqual([`login:${hostname}`]);
+    // unlocked: straight to the provider, which asks
+    await apple.unlock.unlock("secret");
+    expect(await offer(login)).toMatchObject({ status: "saved" });
+    expect(apple.saved).toEqual([{ hostname, username: "alice", password: "pw" }]);
+  });
+
   it("gives up on a card left unanswered, or waiting for an unlock that never comes", async () => {
     const work = wallet("work", "Work");
     const { cards, offer, shown, closed } = setUp({ accounts: [work] });
@@ -307,5 +358,56 @@ describe("SaveCards", () => {
     const never = setUp({ accounts: [work], loaded: async () => false });
     expect(await never.offer(card(NEW_CARD))).toEqual({ status: "not-saved" });
     expect(never.told.filter((t) => t.message.type === "show-save-card")).toEqual([]);
+  });
+
+  it("follows a sign-in's redirects: shows again on the site's next pages in its tab", async () => {
+    const work = wallet("work", "Work");
+    await work.unlock.unlock("secret");
+    const { cards, offer, shown, shows } = setUp({ accounts: [work] });
+    void offer(card(NEW_CARD));
+    const nonce = await shown();
+    expect(shows(nonce)).toBe(1);
+    cards.pageLoaded(TAB, `https://www.${hostname}/account`);
+    expect(shows(nonce)).toBe(2);
+    // not in another tab, on another site, or on a page we don't fill (plain http)
+    cards.pageLoaded(TAB + 1, `https://${hostname}/`);
+    cards.pageLoaded(TAB, "https://other.example/");
+    cards.pageLoaded(TAB, `http://${hostname}/`);
+    cards.pageLoaded(TAB, undefined);
+    expect(shows(nonce)).toBe(2);
+  });
+
+  it("follows only the tab's newest card, and only while it asks", async () => {
+    const work = wallet("work", "Work");
+    await work.unlock.unlock("secret");
+    const { cards, offer, shown, shows } = setUp({ accounts: [work] });
+    void offer(card(NEW_CARD));
+    const first = await shown();
+    void offer(card({ ...NEW_CARD, number: "4000056655665556" }));
+    await vi.waitFor(async () => expect(await shown()).not.toBe(first));
+    const second = await shown();
+    cards.pageLoaded(TAB, `https://${hostname}/`);
+    expect([shows(first), shows(second)]).toEqual([1, 2]);
+    // the newest ended: the one it replaced on the page doesn't come back
+    await cards.answer(TAB, second, { choice: "not-now" });
+    cards.pageLoaded(TAB, `https://${hostname}/`);
+    expect([shows(first), shows(second)]).toEqual([1, 2]);
+
+    const saved = setUp({ accounts: [work] });
+    void saved.offer(card(NEW_CARD));
+    const nonce = await saved.shown();
+    await saved.cards.answer(TAB, nonce, save("work"));
+    saved.cards.pageLoaded(TAB, `https://${hostname}/`);
+    expect(saved.shows(nonce)).toBe(1);
+  });
+
+  it("stops following once its time is up: the user is browsing on, not being redirected", async () => {
+    const work = wallet("work", "Work");
+    await work.unlock.unlock("secret");
+    const { cards, offer, shown, shows } = setUp({ accounts: [work], followMs: 0 });
+    void offer(card(NEW_CARD));
+    const nonce = await shown();
+    cards.pageLoaded(TAB, `https://${hostname}/`);
+    expect(shows(nonce)).toBe(1);
   });
 });

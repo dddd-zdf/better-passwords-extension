@@ -13,19 +13,28 @@ public struct HostRelay: Sendable {
         func keepUnlockKey(account: String, key: Data) async -> CompanionError?
         func readUnlockKey(account: String) async -> Result<Data, CompanionError>
         func forgetUnlockKey(account: String) async -> Bool
-        func linkStrongbox() async -> Result<StrongboxLink.State, CompanionError>
+        func hideMyEmailStatus() async -> Bool
+        func createHideMyEmail(hostname: String) async -> Result<String, CompanionError>
     }
 
     let agent: any Agent
     let appVersion: String?
     let openApp: @Sendable () -> Bool
+    let linkStrongbox: @Sendable () -> Result<StrongboxLink.State, CompanionError>
 
     /// `appVersion` is the version of the app the host is part of. `openApp` brings the app's window
-    /// up; it doesn't involve the agent.
-    public init(agent: any Agent, appVersion: String? = nil, openApp: @escaping @Sendable () -> Bool = { false }) {
+    /// up, and `linkStrongbox` links Strongbox for the browser that started the host: neither
+    /// involves the agent, so they work before Touch ID or emails are turned on.
+    public init(
+        agent: any Agent, appVersion: String? = nil, openApp: @escaping @Sendable () -> Bool = { false },
+        linkStrongbox: @escaping @Sendable () -> Result<StrongboxLink.State, CompanionError> = {
+            .failure(.untrustedCaller)
+        }
+    ) {
         self.agent = agent
         self.appVersion = appVersion
         self.openApp = openApp
+        self.linkStrongbox = linkStrongbox
     }
 
     public func handle(_ data: Data) async -> HostResponse {
@@ -36,9 +45,12 @@ public struct HostRelay: Sendable {
         case .hello:
             switch await agent.status() {
             case .success(let trusted):
-                let update = await agent.availableUpdate()
-                var response = HostResponse(ok: true, app: appVersion, update: update, accessibility: trusted)
-                let keys = await agent.unlockKeysStatus()
+                async let update = agent.availableUpdate()
+                async let keysStatus = agent.unlockKeysStatus()
+                async let hideMyEmail = agent.hideMyEmailStatus()
+                var response = HostResponse(ok: true, app: appVersion, update: await update, accessibility: trusted)
+                response.hideMyEmail = await hideMyEmail
+                let keys = await keysStatus
                 response.biometrics = keys.biometrics
                 response.browserSupported = keys.browserSupported
                 return response
@@ -83,10 +95,22 @@ public struct HostRelay: Sendable {
             }
             return HostResponse(ok: await agent.forgetUnlockKey(account: account))
         case .linkStrongbox:
-            switch await agent.linkStrongbox() {
+            switch linkStrongbox() {
             case .success(let state):
                 var response = HostResponse(ok: true)
                 response.strongbox = state
+                return response
+            case .failure(let error):
+                return .failure(error)
+            }
+        case .createHideMyEmail:
+            guard let hostname = request.hostname, HideMyEmail.isHostname(hostname) else {
+                return HostResponse(ok: false, message: "say which site")
+            }
+            switch await agent.createHideMyEmail(hostname: hostname) {
+            case .success(let address):
+                var response = HostResponse(ok: true)
+                response.address = address
                 return response
             case .failure(let error):
                 return .failure(error)

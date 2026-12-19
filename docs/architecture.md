@@ -58,6 +58,12 @@ Email aliases are separate from accounts (`src/aliases/`): they work with any pa
 
 macOS asks before Apple's helper saves anything, so for an unlocked Apple account the extension just hands the login over. Bitwarden saves whatever it's sent, so for Bitwarden the extension asks first, with a card in the page (`entrypoints/save/`, framed by the content script like the menu, with its own nonce). The card also asks when the account a save goes to is locked (Apple included: macOS can't ask until it's unlocked), offering to unlock it, or to save to another account the user picks. Which one happens depends on the account's `logins.saving.asksFirst` and state, not its provider (`offerSave` in `src/saving/offer-save.ts`). The whole set of cases is in [saving](saving.md).
 
+## The browser's own password manager
+
+Browsers offer to save and fill passwords too, over our menu. The user can turn that off (`src/browser-passwords.ts`) in a step of the first setup, which can be skipped, or with a switch in the toolbar popup. If the browser fills a login form anyway, the inline menu ends with a line leading to the same step, until it's followed or dismissed once (`src/autofill/browser-fill.ts`).
+
+It's the browser's own switch (`privacy.services.passwordSavingEnabled`), behind the optional `privacy` permission ("Change your privacy-related settings"), which is asked for by that click and given back with turning it on again. Removing the extension also gives the browser its setting back. Firefox then stops filling too. Chromium only stops offering to save: it still lists the passwords it already has, on a click and as the user types. So while it's off the content script keeps that list closed on login fields, with the field read-only for the moment of the click and right after each typed character (`listsSavedPasswords` in `src/autofill/browser-lists.ts`). The background tells the content scripts through `Settings.browserPasswordsOff`, which it copies from the browser. Chromium browsers other than Brave also go on filling those passwords as a page loads, which only deleting them stops, so the step links to them there.
+
 ## Payment cards
 
 Cards belong to no site, so any page's payment form may take one. `src/autofill/card-fields.ts` finds a card form's fields: marked with `autocomplete` (`cc-number`, `cc-exp`, `cc-csc`…), or named and labelled for a card part. A field counts only when its form (or the box around it, outside forms) also asks for a card number, so a "Name" or "Month" field elsewhere is never taken for a card's. Fields that are a card's are checked before any other kind, as a security code is sometimes a password field. The menu offers:
@@ -81,7 +87,7 @@ Better Passwords uses its own extension identity whether installed from a browse
 
 macOS's preinstalled `com.apple.passwordmanager` manifest allows only Apple's extension IDs. Better Passwords does not reuse those IDs or alter Apple's registration, and can be installed alongside Apple's extension.
 
-Chromium builds carry the Chrome Web Store's public key, so unpacked builds get the same extension ID as the store version. Firefox has its own add-on identity and manifest format. Build output lives in `chrome-mv3` and `firefox-mv2`; GitHub and store distribution do not select different runtime behavior. The companion host allows only Better Passwords' own browser identities.
+Chromium builds carry the Chrome Web Store's public key, so unpacked builds get the same extension ID as the store version. Firefox has its own add-on identity and manifest format. Both are Manifest V3, so the user can choose which sites the extension may access ([site-access.md](site-access.md)). Build output lives in `chrome-mv3` and `firefox-mv3`; GitHub and store distribution do not select different runtime behavior. The companion host allows only Better Passwords' own browser identities.
 
 ## Why the browser has to launch Apple's helper
 
@@ -126,7 +132,7 @@ Every menu gets a random nonce, issued by the background with its answer to the 
 2. refuses unless the menu has been genuinely visible for the last 300 ms (see the [threat model](threat-model.md)),
 3. fills around the field the menu was opened on, within that field's form.
 
-The content script runs in the page, in iframes of the page's own origin with only that origin around them, and in HTTPS iframes on another host of the page's site right inside the page (Schwab's sign-in on `sws-gateway-nr.schwab.com` inside `www.schwab.com`, Apple's on `idmsa.apple.com` inside `appstoreconnect.apple.com`). Such a frame can't read the page's address, so the background checks the site: the same registrable domain by the public suffix list, private part included, so two `github.io` sites stay apart (`isSameSiteFrame` in `apps/extension/src/same-site-frame.ts`). Once that frame asks for the menu, the tab is filled and saved for the frame's host until a field of the page's own origin asks. Logins in iframes of other sites are never filled, except from the popup into the window of a service that connects banks, such as Plaid ([bank-connections.md](bank-connections.md)).
+The content script runs in the page, in iframes of the page's own origin with only that origin around them, and in HTTPS iframes on another host of the page's site right inside the page (Schwab's sign-in on `sws-gateway-nr.schwab.com` inside `www.schwab.com`, Apple's on `idmsa.apple.com` inside `appstoreconnect.apple.com`). Such a frame can't read the page's address, so the background checks the site: the same registrable domain by the public suffix list, private part included, so two `github.io` sites stay apart (`isSameSiteFrame` in `apps/extension/src/same-site-frame.ts`). Once that frame asks for the menu, the tab is filled and saved for the frame's host until a field of the page's own origin asks. The toolbar popup fills such a frame too, after the page's own origin and its same-origin frames (`sameSiteFrames` in `background.ts`), including a login the user chose for another site ("Fill Anyway"). A login the user chose for another site ("Fill Anyway") also goes into an HTTPS frame of any site right inside the page, since a portal may show another site's sign-in (a `hypovereinsbank.de` form inside a `unicreditgroup.eu` portal). Other fills and the inline menu never go to a frame of another site. Logins in iframes of other sites are otherwise never filled, except from the popup into the window of a service that connects banks, such as Plaid ([bank-connections.md](bank-connections.md)).
 
 ### Menus for fields in iframes
 
@@ -195,14 +201,16 @@ These are words read on pages, not the extension's own copy, and they never go i
 
 ## The extension's own words
 
-Everything the extension says (its pages, the inline menu, errors, the store title and summary) is a message in `public/_locales/<language>/messages.json`, read with the browser's i18n API (`src/i18n.ts`). That API works in the worker, the pages, content scripts and the framed menu alike, synchronously, so nothing is loaded at run time. The language is the browser's; there's no picker. English is the default and has every message, and a message missing from another language falls back to it.
+Everything the extension says (its pages, the inline menu, errors, the store title and summary) is a message in `public/_locales/<language>/messages.json`, read with the browser's i18n API (`src/i18n.ts`). That API works in the worker, the pages, content scripts and the framed menu alike, synchronously, so nothing is loaded at run time. The language is the browser's; there's no picker. English is the default and has every message, and a message missing from another language falls back to it. The languages: Arabic, Brazilian Portuguese, Dutch, French, German, Italian, Japanese, Korean, Polish, Simplified Chinese, Spanish.
 
 - `t("key", { name: value })` fills placeholders by name. The browser fills them by position, so a placeholder's `content` is its place in alphabetical order (`$1` for the first name), whatever the order in the text, and translations can move them.
 - `tn("key", count)` is for counted messages, kept as plural forms (`key_one`, `key_other`, and `key_few`, `key_many`… where a language has them) and picked with `Intl.PluralRules` in the messages' own language (the `locale` message).
 - `tNodes` is for a sentence with a link in it: the link goes where its placeholder is.
 - Sentences are whole messages, never put together from pieces, and names (Mac or PC, an account, a site) are placeholders.
 
-Errors from packages say what they say in English; the extension passes Bitwarden's a translation (`setWords`, `src/accounts/bitwarden/words.ts`), and Apple's helper's few the user sees (a mistyped code) are put in words in `src/accounts/apple/session.ts`. A problem report stays in English, for the developer. `test/i18n.test.ts` checks every language's messages against English, that every message is used, and the store's length limits.
+Arabic is read right to left: `localizePage()` sets the page's direction, and the CSS follows with logical properties (`margin-inline-start`, `text-align: start`), never `left` and `right`. Pictures (the connection drawing, the mode previews) stay as drawn. Usernames, addresses and card numbers get `dir="auto"`. Copy is longer in most languages than in English, so labels have to be able to wrap.
+
+Errors from packages say what they say in English; the extension passes Bitwarden's a translation (`setWords`, `src/accounts/bitwarden/words.ts`), and Apple's helper's few the user sees (a mistyped code) are put in words in `src/accounts/apple/session.ts`. A problem report stays in English, for the developer. `test/unit/i18n.test.ts` checks every language's messages against English, that every message is used, and the store's length limits.
 
 ## New passwords (sign-up and change-password forms)
 
@@ -225,3 +233,33 @@ Below Hide My Email, email fields list the emails on the user's own contact card
 Email fields get a menu that offers Hide My Email: a sign-up's, and any other that isn't part of a sign-in (a newsletter, a contact form). A lone field named for the account (`name="username"`, a forgot-password form) or in a form that signs in gets saved logins instead. Until the user turns it on, it's a hint with a ✕ that dismisses it for good (the popup can still turn it on). Once on, the menu shows the address made for this site before, or creates one: "Hide My Email…" proposes a random address ("Try Another" for a new one), and choosing it reserves it with the site as its label, then fills it in.
 
 Apple's helper has no Hide My Email, so this uses icloud.com's web service with the browser's icloud.com sign-in (`src/aliases/icloud/`, background only). That service accepts only icloud.com's Origin. While the feature is on, a session rule sets Origin and Referer on requests to iCloud that our extension starts outside any tab, which means our background's own. Turning the feature off removes the rule. See the [threat model](threat-model.md).
+
+The menu offers to sign in only when iCloud says this browser is signed out. iCloud answers a request without its Origin with the same status (421) as a missing sign-in, so the reply's text tells them apart, and the rule is set again. When the service refuses a sign-in that was checked up to five minutes ago, it's checked once more first. A sign-in still waiting for its two-factor code counts as signed out: not all of the account's services are listed yet, so it would look like one without iCloud+. Anything else (no connection, iCloud down) isn't a sign-out, as signing in wouldn't help: the menu offers to create an address as usual, and shows an error only if that fails.
+
+How long that sign-in lasts depends on how it was made (measured 2026-12-12). A passkey never offers "Keep me signed in" and ends with the browser. A password with that box ticked lasts 30 days, and every check starts the 30 days again. So the extension helps people to the lasting kind, and keeps it:
+
+- **What it remembers** (`session-record.ts`): whether the last sign-in was a kept one, from iCloud's own reply, and when it was last checked. Nothing else, and it's deleted when the feature is turned off.
+- **A tip on the menu's sign-in row**, unless the last sign-in was a kept one.
+- **A hint in Apple's sign-in form** (`icloud-sign-in.content.ts`), only in the tab that row opened, for ten minutes. It points at the email field while a passkey is offered, then at the checkbox until it's ticked. It takes no clicks and never ticks the box. If Apple changes the form, it shows nothing.
+- **A renewal**: a daily alarm, only while the feature is on, checks a kept sign-in that hasn't been checked for a week.
+
+A site that has addresses is offered those first, newest at the top, and "Create Another Address…" after them: a second account, or an address that gets spam, needs a new one, but an equal row would invite duplicates. One that is already listed as a saved login isn't listed again.
+
+The menu offers **one way to make an address, and we pick it**. The row reads the same whichever it is:
+
+| | Companion app that shows the sheet | Older app, no app, Windows |
+| --- | --- | --- |
+| Signed in | In the menu | In the menu |
+| Signed out | Apple's own sheet | "Sign In to iCloud" |
+| iCloud doesn't answer | Apple's own sheet | In the menu, trying iCloud again |
+
+icloud.com comes first, as only it lists the addresses a site already has. The [sheet](companion.md#hide-my-email) needs neither. The price: signed out, we can't tell that a site has an address.
+
+- **Turning it on** from the hint goes straight to a new address, unless the site has one.
+- **If the sheet closes without an address**, the menu adds "Sign In to iCloud" below. An alert in the sheet (about iCloud+, say) looks the same to us as Cancel, so this is what keeps someone from going in circles: once signed in, iCloud's reply says what's missing.
+- **The popup** has the same sign-in under the Hide My Email setting, while signed out.
+- **On a Mac without the app**, the menu suggests it next to the sign-in it would spare, instead of for the contact card: one suggestion at a time, dismissed together.
+
+`email-menu-states.test.ts` runs the menu in every mix of app, iCloud, settings, contacts and logins, and checks these rules.
+
+An address from the sheet is filled in under the same checks as any other, and kept in `storage.session` for its site, so the menu can offer it again until the browser quits, even if the page was gone by the time it was made.

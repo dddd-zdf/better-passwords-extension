@@ -45,6 +45,12 @@ export const SAVE_CARD_REFRESH = "save-card-refresh";
 /** "elsewhere": Save Another Way, where the card offers it (see SaveFlow.elsewhere). */
 export type SaveCardAnswer =
   | { choice: "save"; account: string }
+  /** On the card for all accounts (see AllView): save to each of them, or leave the locked ones out. */
+  | { choice: "save-all" }
+  | { choice: "save-unlocked" }
+  /** One of its accounts: unlock it, or try it again after it failed. */
+  | { choice: "unlock"; account: string }
+  | { choice: "retry"; account: string }
   | { choice: "not-now" }
   | { choice: "never" }
   | { choice: "elsewhere" };
@@ -104,6 +110,8 @@ export type Request =
   | { type: "strongbox-setup" }
   /** Opens Strongbox if it isn't (for the setup page). */
   | { type: "open-strongbox" }
+  /** Adds the databases the user picked (by account id); the setup page's answer is where it's at. */
+  | { type: "add-strongbox-databases"; accounts: string[] }
   /** `tabId` is required from the popup; the inline menu is always bound to its own tab. */
   | { type: "list-logins"; tabId?: number }
   /** `ref`: a login from list-logins. */
@@ -232,12 +240,22 @@ export type Request =
   | { type: "generate-hide-my-email"; nonce: string }
   /** Fills an address in; a new (generated) one is reserved for the site first. */
   | { type: "use-hide-my-email"; nonce: string; address: string; reserve: boolean }
+  /** Has the companion app show Apple's Hide My Email sheet for the site, and fills in what it gives. */
+  | { type: "create-hide-my-email"; nonce: string }
   | { type: "open-icloud" }
+  /** Whether this browser is signed out of icloud.com, for the popup (false: signed in, or no answer). */
+  | { type: "icloud-signed-out" }
+  /** From Apple's sign-in form on icloud.com: whether it's in the tab "open-icloud" opened. */
+  | { type: "icloud-sign-in-hint" }
   | { type: "open-icloud-plus" }
   /** Fills one of the user's own emails (from their contact card) in. */
   | { type: "fill-email"; nonce: string; email: string }
   | { type: "dismiss-companion-emails-hint" }
   | { type: "open-companion-page" }
+  /** Opens the setup page's step that turns the browser's own password manager off. */
+  | { type: "open-browser-passwords" }
+  /** The browser's own password manager was turned off or on: the background looks which. */
+  | { type: "browser-passwords-changed" }
   /** Opens the setup page in a tab (from the inline menu, before this browser is set up). */
   | { type: "open-setup-page" }
   /** The user has seen that setup worked; stop saying so. */
@@ -359,13 +377,24 @@ export interface Settings {
    */
   hideAddressList: boolean;
   /**
+   * Offer to turn the browser's own password manager off when it fills a login form too (see
+   * browser-fill.ts). Until it's turned off, from anywhere, or the user follows or dismisses it once.
+   */
+  browserFillHint: boolean;
+  /**
+   * The browser's own password manager is turned off (see browser-passwords.ts), so login fields keep
+   * its list of saved passwords closed too. Not the user's to set here: the background copies it from
+   * the browser, for content scripts, which can't ask.
+   */
+  browserPasswordsOff: boolean;
+  /**
    * Minimal mode: suggestions never open by themselves. An icon at the end of the focused field
    * opens them, or ↓.
    */
   minimalMode: boolean;
   /**
    * The account new logins are saved to (its id); empty: none picked, the first in the user's
-   * order that saves them (see defaultAccount).
+   * order that saves them (see defaultAccount). Or SAVE_TO_ALL: every account that saves them.
    */
   saveNewLoginsTo: string;
   /** The same for new payment cards. */
@@ -387,6 +416,8 @@ export const DEFAULT_SETTINGS: Settings = {
   companionTouchIdHint: true,
   hidePasskeyList: true,
   hideAddressList: true,
+  browserFillHint: true,
+  browserPasswordsOff: false,
   minimalMode: false,
   saveNewLoginsTo: "",
   saveNewCardsTo: "",
@@ -412,6 +443,8 @@ export interface Status {
   extensionUpdate?: string;
   /** This browser was just set up and hasn't been unlocked yet: say it worked, once. */
   justConnected?: boolean;
+  /** Strongbox's databases with AutoFill on that aren't added here, while it's linked and answers. */
+  strongboxNotAdded?: number;
 }
 
 /**
@@ -430,6 +463,8 @@ export interface LoginsResult {
   chosen?: string;
   /** The ref of a login of another site linked to this tab by the popup's search; listed first. */
   linked?: string;
+  /** The ref of the login last filled on this site, when there's one; listed first after those above. */
+  lastUsed?: string;
   /** A local http page the user allowed filling on: it isn't secure (docs/local-http.md). */
   insecure?: true;
   /** The page asks for a passkey on its username field: the ones saved for it (docs/passkeys.md). */
@@ -505,16 +540,19 @@ export interface GeneratedPasswords {
 
 /**
  * Hide My Email for an email field. "hint": not turned on yet, offer it; "ready": on, with
- * the address made for this site before, if any; "signed-out": no icloud.com sign-in in this browser.
+ * the addresses made for this site before, newest first; "signed-out": no icloud.com sign-in in this browser
+ * (`keepTip`: suggest "Keep me signed in", which the last sign-in wasn't made with); "error": iCloud
+ * didn't answer. In both, `sheet`: the companion app can create an address without it, in Apple's
+ * own sheet; `addresses`: those made so for this site since the browser started.
  */
 export type HideMyEmailState =
   | { state: "off" }
   | { state: "hint" }
-  | { state: "signed-out" }
+  | { state: "signed-out"; keepTip?: true; sheet?: true; addresses?: string[] }
   /** The account has no Hide My Email; it has just been turned off. */
   | { state: "needs-icloud-plus" }
-  | { state: "ready"; address?: string }
-  | { state: "error"; message: string };
+  | { state: "ready"; addresses?: string[] }
+  | { state: "error"; sheet?: true; addresses?: string[] };
 
 /**
  * The user's own emails, from their contact card through the companion app. "hint": no app yet,
@@ -535,7 +573,7 @@ export interface EmailSuggestions {
    * they're listed first (none saved: the menu says so, as on a login field). "locked": none can be
    * listed until unlocked, so the menu offers that first.
    */
-  logins?: { state: "ready"; hostname: string; logins: LoginRef[] } | { state: "locked" };
+  logins?: { state: "ready"; hostname: string; logins: LoginRef[]; lastUsed?: string } | { state: "locked" };
 }
 
 export type NewPasswordResult = "filled" | "menu-hidden" | "no-fields" | "origin-mismatch";
@@ -575,7 +613,8 @@ interface Responses {
   /** Without the passwords: the popup only shows who they're for. */
   "unconfirmed-passwords": { id: string; username: string }[];
   /** `saved`: the account confirmed it has it now; else its provider is asking the user. */
-  "save-unconfirmed-password": { saved: boolean; account: string };
+  /** `onPage`: the card for all accounts asks on the page (see AllPlan), under the popup. */
+  "save-unconfirmed-password": { saved: boolean; account: string; onPage?: true };
   "email-suggestions": EmailSuggestions;
   /** `asking`: the popup (or, if it can't open, a small window) asks for Firefox's permission. */
   "enable-hide-my-email": EmailSuggestions | { asking: true };
@@ -603,6 +642,7 @@ interface Responses {
   "link-strongbox": { state: StrongboxLinkState; setup?: StrongboxSetup };
   "strongbox-setup": StrongboxSetup;
   "open-strongbox": StrongboxSetup;
+  "add-strongbox-databases": StrongboxSetup;
   "list-accounts": AccountView[];
   "open-unlock": null;
   "save-card": SaveCardDetails;
@@ -619,11 +659,16 @@ interface Responses {
   "dismiss-hide-my-email-hint": null;
   "generate-hide-my-email": { address: string };
   "use-hide-my-email": { result: string };
+  "create-hide-my-email": { result: string; address: string };
   "open-icloud": null;
+  "icloud-signed-out": boolean;
+  "icloud-sign-in-hint": boolean;
   "open-icloud-plus": null;
   "fill-email": { result: string };
   "dismiss-companion-emails-hint": null;
   "open-companion-page": null;
+  "open-browser-passwords": null;
+  "browser-passwords-changed": null;
   "open-companion-app": null;
   "check-unlock-keys": UnlockKeysState;
   "open-setup-page": null;
@@ -726,6 +771,11 @@ export type MenuMessage =
    * the menu opened (the page tagged it later, as GitHub does), so the menu offers to show it now.
    */
   | { type: "menu-passkeys"; nonce: string }
+  /**
+   * Also from the content script: the browser's own password manager filled the menu's form after
+   * the menu opened (the user picked one of its passwords), so the menu offers to turn it off.
+   */
+  | { type: "menu-browser-filled"; nonce: string }
   /**
    * Sent by the background to every extension page when an account unlocks or locks (say, from the
    * popup). `unlocked`: whether any account is unlocked now.

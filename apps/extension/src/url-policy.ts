@@ -70,6 +70,25 @@ export function hostPattern(host: string): string {
   return `http://${host}/*`;
 }
 
+/** The match pattern a page's site is granted by: its scheme and host, on every port and path. */
+export function sitePattern(url: URL): string {
+  return `${url.protocol}//${url.hostname}/*`;
+}
+
+/**
+ * Whether the match pattern `match` (as the manifest lists them) takes in all of `pattern` (as the
+ * browser reports a grant): every https site's covers "https://example.com/*", and itself.
+ */
+export function covers(match: string, pattern: string): boolean {
+  const parse = (p: string) => /^(\*|https?):\/\/([^/]+)\//.exec(p === "<all_urls>" ? "*://*/" : p);
+  const [, outerScheme, outerHost] = parse(match) ?? [];
+  const [, scheme, host] = parse(pattern) ?? [];
+  if (!outerScheme || !outerHost || !scheme || !host) return false;
+  if (outerScheme !== "*" && outerScheme !== scheme) return false;
+  if (outerHost === "*" || outerHost === host) return true;
+  return outerHost.startsWith("*.") && (host === outerHost.slice(2) || host.endsWith(outerHost.slice(1)));
+}
+
 /** The host of a plain http page on a local network, which the user may allow filling on. */
 export function allowableHost(rawUrl: string | undefined): string | undefined {
   try {
@@ -84,6 +103,19 @@ export function allowableHost(rawUrl: string | undefined): string | undefined {
 export function sameFillableOrigin(a: string | undefined, b: string | undefined): boolean {
   const origin = fillableUrl(a)?.origin;
   return origin !== undefined && origin === fillableUrl(b)?.origin;
+}
+
+/**
+ * The origin of an HTTPS frame right inside the page, of any site. Only for the popup's "Fill
+ * anyway": a login the user picked for another site goes into a frame that may be that site's own
+ * (a bank's sign-in inside its customer's portal). Nothing else may call it: no other fill, and no
+ * menu, goes to a frame of another site. Injected on its own, so it uses nothing from here.
+ */
+export function directFrameOrigin(view: Window = window): string | undefined {
+  const { contentType } = view.document;
+  if (contentType !== "text/html" && contentType !== "application/xhtml+xml") return undefined;
+  const { protocol, origin } = view.location;
+  return protocol === "https:" && view !== view.top && view.parent === view.top ? origin : undefined;
 }
 
 /**

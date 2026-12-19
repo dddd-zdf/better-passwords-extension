@@ -2,6 +2,7 @@ import "./style.css";
 import type { FoundLogin } from "@/src/accounts/registry.ts";
 import {
   SAVE_KINDS,
+  SAVE_TO_ALL,
   SAVE_TO_LABEL,
   SAVE_TO_SETTING,
   type SaveKind,
@@ -10,9 +11,11 @@ import {
 } from "@/src/accounts/save-to.ts";
 import type { AccountView } from "@/src/accounts/types.ts";
 import { HME_CONSENT_PORT, requestHideMyEmailConsent } from "@/src/aliases/icloud/consent.ts";
+import { browserPasswordsOff, turnOffBrowserPasswords, turnOnBrowserPasswords } from "@/src/browser-passwords.ts";
 import { askToClearClipboard } from "@/src/clipboard.ts";
-import { DISPLAY_NAME } from "@/src/config.ts";
+import { DISPLAY_NAME, FILL_MATCHES } from "@/src/config.ts";
 import { localizePage, t, tn } from "@/src/i18n.ts";
+import { lastUsedMark } from "@/src/menu/suggestions.ts";
 import {
   type BankConnectionView,
   type LoginsResult,
@@ -62,6 +65,7 @@ import {
   OPEN,
   OPEN_LOCK,
   PERSON,
+  REFRESH,
   svgMarkup,
   TIMER,
 } from "@/src/ui/icons.ts";
@@ -72,7 +76,7 @@ import { revealable } from "@/src/ui/reveal.ts";
 import { appleSetupStarted, poll, setupFlow } from "@/src/ui/setup.ts";
 import { offerSignInLogins } from "@/src/ui/sign-in-fill.ts";
 import { animateSteps } from "@/src/ui/steps.ts";
-import { allowableHost, hostPattern } from "@/src/url-policy.ts";
+import { allowableHost, covers, hostPattern, sitePattern } from "@/src/url-policy.ts";
 
 localizePage();
 applySystemAccent();
@@ -657,6 +661,10 @@ async function showHome(status: Status, mine: number, error?: string) {
   // a local http page: filling there is up to the user (docs/local-http.md)
   const insecure = tabId === undefined ? null : await send({ type: "insecure-page", tabId }).catch(() => null);
   const allowLine = tabId !== undefined && insecure && !insecure.allowed ? allowInsecure(tabId, insecure.host) : null;
+  // a site the user took the extension's access away from: the popup still fills there
+  const blocked = tabId === undefined || insecure ? undefined : await blockedSite(tabId);
+  const siteLine = blocked ? allowSite(blocked) : null;
+  const serverLines = await blockedServers(ready);
 
   if (mine !== turn) return;
 
@@ -683,6 +691,7 @@ async function showHome(status: Status, mine: number, error?: string) {
       pageLogins = loginList(tabId as number, result, sources);
     }
     if (result.insecure && tabId !== undefined) pageLogins = h("div", {}, pageLogins, stopInsecure(tabId));
+    if (siteLine) pageLogins = h("div", {}, pageLogins, h("div", { class: "page-access-below" }, siteLine));
     // a bank's sign-in in a service's window on the page (docs/bank-connections.md), above the page's own
     const banks = tabId === undefined ? [] : await send({ type: "bank-connections", tabId }).catch(() => []);
     if (tabId !== undefined && banks.length > 0) {
@@ -716,6 +725,8 @@ async function showHome(status: Status, mine: number, error?: string) {
     body,
     // while locked there's no list to put it in
     anyUnlocked || !allowLine ? null : h("section", { class: "card" }, allowLine),
+    anyUnlocked || !siteLine ? null : h("section", { class: "card" }, siteLine),
+    ...serverLines.map((line) => h("section", { class: "card" }, line)),
     unconfirmed,
     errorLine(error),
     // built last: an open unlock asks for a code as it's made
@@ -740,6 +751,77 @@ async function siteOf(tabId: number): Promise<string | undefined> {
 }
 
 /**
+ * The tab's site as a match pattern, when it's one we fill on (https, this computer) but the user
+ * took the extension's access to it away, in the browser's own site access settings.
+ */
+async function blockedSite(tabId: number): Promise<string | undefined> {
+  const tab = await browser.tabs.get(tabId).catch(() => undefined);
+  let pattern: string;
+  try {
+    pattern = sitePattern(new URL(tab?.url ?? ""));
+  } catch {
+    return undefined;
+  }
+  if (!FILL_MATCHES.some((match) => covers(match, pattern))) return undefined;
+  return (await browser.permissions.contains({ origins: [pattern] }).catch(() => true)) ? undefined : pattern;
+}
+
+/** Allows the site again: the background puts the content scripts back in its open tabs. */
+function allowSite(pattern: string) {
+  const allow = h("button", { class: "primary", type: "button", textContent: t("allow") });
+  allow.addEventListener("click", () => {
+    // asked right in the click: browsers ask only while handling one
+    void browser.permissions.request({ origins: [pattern] }).then(
+      async (granted) => {
+        if (granted) await refresh();
+      },
+      () => {},
+    );
+  });
+  return h(
+    "div",
+    { class: "page-access" },
+    h("span", { class: "avatar app" }, icon(KEY)),
+    h("p", { textContent: t("popup_allow_site") }),
+    allow,
+  );
+}
+
+/** Signed-in accounts whose server the user took the extension's access away from (they can't sync). */
+async function blockedServers(accounts: AccountView[]): Promise<Node[]> {
+  const lines: Node[] = [];
+  for (const account of accounts) {
+    const { sites } = account;
+    if (!sites?.length || account.state === "needs-setup") continue;
+    if (await browser.permissions.contains({ origins: sites }).catch(() => true)) continue;
+    const allow = h("button", { class: "primary", type: "button", textContent: t("allow") });
+    allow.addEventListener("click", () => {
+      void browser.permissions.request({ origins: sites }).then(
+        async (granted) => {
+          if (granted) await refresh();
+        },
+        () => {},
+      );
+    });
+    lines.push(
+      h(
+        "div",
+        { class: "page-access" },
+        h("span", { class: "avatar app" }, icon(REFRESH)),
+        h(
+          "p",
+          {},
+          t("popup_allow_server", { account: account.label }),
+          account.detail ? h("small", { textContent: account.detail }) : null,
+        ),
+        allow,
+      ),
+    );
+  }
+  return lines;
+}
+
+/**
  * On a local http page not allowed yet: the user may allow filling there, and the browser's own
  * prompt asks for the host (docs/local-http.md).
  */
@@ -761,7 +843,7 @@ function allowInsecure(tabId: number, host: string) {
   });
   return h(
     "div",
-    { class: "insecure-page" },
+    { class: "page-access" },
     h("span", { class: "avatar app" }, icon(OPEN_LOCK)),
     h("p", { textContent: t("popup_allow_insecure") }),
     allow,
@@ -815,7 +897,7 @@ function avatar(username: string, source: AccountView | undefined) {
 
 /** A login's name: its username, and the site it's saved for under it when that's worth saying. */
 function loginName(username: string, site?: string) {
-  const name = h("span", { class: "name", textContent: username || t("no_username") });
+  const name = h("span", { class: "name", textContent: username || t("no_username"), dir: "auto" });
   if (site === undefined) return name;
   return h("span", { class: "name two-line" }, name, h("span", { class: "detail", textContent: site }));
 }
@@ -826,11 +908,12 @@ function loginName(username: string, site?: string) {
  */
 function loginList(
   tabId: number,
-  { logins, chosen, linked }: LoginsResult,
+  { logins, chosen, linked, lastUsed }: LoginsResult,
   sources: Map<string, AccountView> | undefined,
 ) {
   const counts = new Map<string, number>();
   for (const { username } of logins) counts.set(username, (counts.get(username) ?? 0) + 1);
+  const mark = lastUsedMark(logins, lastUsed);
   const items = logins.map(({ ref, username, account, site }) => {
     const source = sources?.get(account);
     const button = h(
@@ -843,6 +926,7 @@ function loginList(
       },
       avatar(username, source),
       loginName(username, ref === linked || (counts.get(username) ?? 0) > 1 ? site : undefined),
+      ref === mark ? h("span", { class: "last-used", textContent: t("last_used") }) : null,
     );
     button.addEventListener("click", () => void fill(tabId, ref));
     return { ref, li: h("li", {}, button) };
@@ -1146,7 +1230,7 @@ async function fillFound(
   try {
     const { result } = await send({ type: "fill-found", tabId, hostname, login });
     if (result === "filled") return window.close();
-    say(result === "no-fields" ? t("popup_no_login_form") : t("page_changed"), true);
+    say(result === "no-fields" ? t("popup_no_login_fields") : t("page_changed"), true);
   } catch (e) {
     if ((e as { code?: string }).code === "superseded") return;
     say(messageOf(e), true);
@@ -1303,7 +1387,9 @@ async function unconfirmedPasswords(tabId: number | undefined) {
         save.addEventListener("click", async () => {
           save.disabled = true;
           try {
-            const { saved, account } = await send({ type: "save-unconfirmed-password", tabId, id });
+            const { saved, account, onPage } = await send({ type: "save-unconfirmed-password", tabId, id });
+            // the card that lists all accounts is on the page, under the popup
+            if (onPage) return window.close();
             note.className = "hint";
             note.textContent = saved ? t("saved_to", { account }) : t("popup_didnt_ask", { account });
             if (saved) item.remove();
@@ -1369,17 +1455,26 @@ async function footer(status: Status, tabId?: number) {
   const option = toggleFor<Toggle>(settings, async (key, on) => {
     if (key === "hideMyEmail" && on && !(await requestHideMyEmailConsent())) return false;
     await send({ type: "set-settings", settings: { [key]: on } });
+    if (key === "hideMyEmail") void offerICloud(on);
     return true;
   });
-  // Chromium only: Firefox shows no passkey or address list over our menu. In minimal mode a click
-  // in the field is the browser's, so its lists show as usual (see browser-lists.content.ts): no
-  // switches then.
-  const browserLists = import.meta.env.FIREFOX
-    ? []
-    : [
-        option("hidePasskeyList", t("popup_passkeys"), t("popup_passkeys_detail")),
-        option("hideAddressList", t("popup_addresses"), t("popup_addresses_detail")),
-      ];
+  // the menu needs it only without the companion app, but only icloud.com knows a site's addresses
+  const iCloud = h("button", { class: "link under-toggle", hidden: true, textContent: t("popup_icloud_sign_in") });
+  iCloud.addEventListener("click", async () => {
+    await send({ type: "open-icloud" });
+    window.close();
+  });
+  const offerICloud = async (on: boolean) => {
+    iCloud.hidden = !on || !(await send({ type: "icloud-signed-out" }).catch(() => false));
+  };
+  void offerICloud(settings.hideMyEmail);
+  // Firefox lists passkeys over our menu too (#68), but has no address list to hide. In minimal mode
+  // a click in the field is the browser's, so its lists show as usual (see browser-lists.content.ts):
+  // no switches then.
+  const browserLists = [
+    option("hidePasskeyList", t("popup_passkeys"), t("popup_passkeys_detail")),
+    ...(import.meta.env.FIREFOX ? [] : [option("hideAddressList", t("popup_addresses"), t("popup_addresses_detail"))]),
+  ];
   for (const list of browserLists) list.hidden = settings.minimalMode;
   const modes = modeSwitch({
     minimal: settings.minimalMode,
@@ -1405,6 +1500,18 @@ async function footer(status: Status, tabId?: number) {
         await refresh(messageOf(error));
       }
     },
+  });
+  // asked of the browser, not kept by us: it's the browser's own switch (src/browser-passwords.ts)
+  const browserManager = { off: await browserPasswordsOff().catch(() => false) };
+  const browserOption = toggleFor<"off">(browserManager, async (_key, off) => {
+    if (off) {
+      const result = await turnOffBrowserPasswords();
+      if (result === "refused") throw new Error(t("bp_refused"));
+      if (result === "declined") return false;
+    } else {
+      await turnOnBrowserPasswords();
+    }
+    browserManager.off = off;
   });
   const accountOption = (account: AccountView) =>
     toggleFor<AccountToggle>(account.settings, (key, on) =>
@@ -1432,6 +1539,8 @@ async function footer(status: Status, tabId?: number) {
       : []),
     option("generatePasswords", t("popup_generate"), t("popup_generate_detail")),
     option("hideMyEmail", t("hide_my_email"), t("popup_hide_my_email_detail")),
+    iCloud,
+    browserOption("off", t("bp_turn_off_manager"), t("bp_turn_off_manager_detail")),
     // the companion app is Mac only; elsewhere there's nothing to offer
     ...(!showsCompanion(status)
       ? []
@@ -1573,7 +1682,7 @@ function accountsSection(
     const setting = SAVE_TO_SETTING[kind];
     const choices = saveToChoices(listed, kind, settings[setting]);
     if (!choices) return [];
-    const { chosen, shown } = choices;
+    const { shown, all, value } = choices;
     const twin = (a: AccountView) => listed.some((b) => b !== a && b.label === a.label);
     const select = h(
       "select",
@@ -1583,8 +1692,9 @@ function accountsSection(
         const text = savesHere(a, kind) ? name : t("account_not_available_here", { account: name });
         return h("option", { value: a.id, textContent: text });
       }),
+      ...(all ? [h("option", { value: SAVE_TO_ALL, textContent: t("save_to_all_accounts") })] : []),
     );
-    select.value = chosen?.id ?? "";
+    select.value = value;
     select.addEventListener("change", () => {
       void send({ type: "set-settings", settings: { [setting]: select.value } }).catch((e) => refresh(messageOf(e)));
     });
@@ -1720,7 +1830,7 @@ function showHideMyEmailConsent() {
   show(
     h("h1", { textContent: t("popup_hme_title") }),
     h("p", {}, t("popup_hme_lead")),
-    h("p", { class: "hint" }, t("popup_hme_firefox")),
+    import.meta.env.FIREFOX ? h("p", { class: "hint" }, t("popup_hme_firefox")) : null,
     error,
     h("div", { class: "actions end" }, notNow, turnOn),
   );

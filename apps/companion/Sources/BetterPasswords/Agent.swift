@@ -16,7 +16,7 @@ enum Agent {
                 support: support)
         }
         // Strongbox moved, or gone: its links follow
-        StrongboxLink.recheck(support: support, checks: StrongboxChecks.live)
+        StrongboxLink.recheck(support: support, checks: .live)
         let delegate = ListenerDelegate()
         let listener = NSXPCListener(machServiceName: Identity.agentService)
         listener.delegate = delegate
@@ -88,31 +88,31 @@ final class AgentSession: NSObject, CompanionAgentProtocol, @unchecked Sendable 
 
     func reportHelper(blocked: Bool, reply: @escaping @Sendable (Bool) -> Void) {
         IdleExit.shared.touch()
-        // The host's parent is the browser. Not Processes.browser(behind:): it needs a running copy
-        // of Apple's helper, and in a blocked browser there is none. A program that runs our host
-        // itself is its parent, which isn't a known browser, so it can't record anything.
-        guard let parent = Processes.parent(of: caller), parent > 1,
-            let app = NSRunningApplication(processIdentifier: parent),
-            let browser = HostManifests.browser(bundleID: app.bundleIdentifier, name: app.localizedName)
-        else { return reply(false) }
+        // The browser behind the host (CallerBrowser). Not Processes.browser(behind:): it needs a
+        // running copy of Apple's helper, and in a blocked browser there is none. A program that
+        // runs our host itself isn't a known browser, so it can't record anything.
+        guard let browser = CallerBrowser.of(host: caller)?.browser else { return reply(false) }
         BrowserLinks().setBlocked(browser.name, blocked)
         reply(true)
     }
 
-    func linkStrongbox(reply: @escaping @Sendable (String?, String?) -> Void) {
-        IdleExit.shared.touch()
-        // The host's parent is the browser, as for reportHelper: a program running our host itself
-        // isn't a known browser, so nothing is written for it.
-        guard let parent = Processes.parent(of: caller), parent > 1,
-            let app = NSRunningApplication(processIdentifier: parent),
-            let browser = HostManifests.browser(bundleID: app.bundleIdentifier, name: app.localizedName)
-        else { return reply(nil, CompanionError.untrustedCaller.rawValue) }
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        do {
-            let state = try StrongboxLink.link(browser, support: support, checks: StrongboxChecks.live)
-            reply(state.rawValue, nil)
-        } catch {
-            reply(nil, CompanionError.manifest.rawValue)
+    func hideMyEmailStatus(reply: @escaping @Sendable (Bool) -> Void) {
+        waiting {
+            await HideMyEmailService.shared.isAvailable()
+        } reply: {
+            reply($0)
+        }
+    }
+
+    func createHideMyEmail(hostname: String, reply: @escaping @Sendable (String?, String?) -> Void) {
+        let caller = caller
+        waiting {
+            await HideMyEmailService.shared.create(hostname: hostname, caller: caller)
+        } reply: { result in
+            switch result {
+            case .success(let address): reply(address, nil)
+            case .failure(let error): reply(nil, error.rawValue)
+            }
         }
     }
 
@@ -147,7 +147,7 @@ final class AgentSession: NSObject, CompanionAgentProtocol, @unchecked Sendable 
         reply(UnlockKeyService.forget(account: account, caller: caller))
     }
 
-    /// Runs a request that may wait for Touch ID: the agent stays up until it's answered.
+    /// Runs a request that may wait for the user (Touch ID, Apple's sheet): the agent stays up until it's answered.
     private func waiting<T: Sendable>(
         _ work: @escaping @Sendable () async -> T, reply: @escaping @Sendable (T) -> Void
     ) {
@@ -206,9 +206,9 @@ actor PairingCodeService {
 }
 
 /// Keys that unlock the extension's accounts (Bitwarden) with Touch ID. Unlike the pairing code,
-/// these don't involve Apple's helper, which needn't run for them. The browser asking is the native
-/// host's parent: it must be a browser we know, signed as that browser. A program that runs our
-/// host itself is the parent instead, and isn't.
+/// these don't involve Apple's helper, which needn't run for them. The browser asking is the one
+/// behind the native host (CallerBrowser): it must be a browser we know, signed as that browser. A
+/// program that runs our host itself is the host's parent instead, and isn't.
 enum UnlockKeyService {
     struct Caller {
         let name: String
@@ -216,13 +216,10 @@ enum UnlockKeyService {
     }
 
     static func browser(behind host: pid_t) -> Caller? {
-        guard let parent = Processes.parent(of: host), parent > 1,
-            let app = NSRunningApplication(processIdentifier: parent),
-            let bundleID = app.bundleIdentifier,
-            let browser = HostManifests.browser(bundleID: bundleID, name: app.localizedName),
-            Processes.process(parent, satisfies: #"anchor apple generic and identifier "\#(bundleID)""#)
+        guard let caller = CallerBrowser.of(host: host), let bundleID = caller.bundleID,
+            Processes.process(caller.pid, satisfies: #"anchor apple generic and identifier "\#(bundleID)""#)
         else { return nil }
-        return Caller(name: browser.name, bundleID: bundleID)
+        return Caller(name: caller.browser.name, bundleID: bundleID)
     }
 
     static func keep(_ key: Data, account: String, caller host: pid_t) async -> CompanionError? {
@@ -303,24 +300,4 @@ final class IdleExit: @unchecked Sendable {
             if self.generation == mine && self.active == 0 { exit(0) }
         }
     }
-}
-
-/// The Mac's answers for StrongboxLink: code signatures on disk, and Launch Services.
-enum StrongboxChecks {
-    static let live = StrongboxLink.Checks(
-        isStrongbox: { path in
-            var code: SecStaticCode?
-            guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &code) == errSecSuccess,
-                let code
-            else { return false }
-            var requirement: SecRequirement?
-            guard
-                SecRequirementCreateWithString(StrongboxLink.requirement as CFString, [], &requirement)
-                    == errSecSuccess,
-                let requirement
-            else { return false }
-            return SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSCheckAllArchitectures), requirement)
-                == errSecSuccess
-        },
-        appInstalled: { NSWorkspace.shared.urlForApplication(withBundleIdentifier: StrongboxLink.appBundleID) != nil })
 }

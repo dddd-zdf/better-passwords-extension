@@ -94,6 +94,7 @@ test("signs in on the setup page, with a two-step code, and fills from the inlin
   await chooseMasterPassword(setup);
   await expect(setup.getByRole("heading", { name: words("setup_modes_title") })).toBeVisible();
   await setup.getByRole("button", { name: words("continue") }).click();
+  await setup.getByRole("button", { name: words("not_now") }).click();
   await expect(setup.getByRole("heading", { name: words("setup_password_managers") })).toBeVisible();
   await expect(setup.getByText("Bitwarden is ready.")).toBeVisible();
   await expect(setup.getByText(server.email)).toBeVisible();
@@ -136,6 +137,7 @@ test("signs in to a self-hosted server, and again there once signed out", { tag:
   await chooseMasterPassword(setup);
   await expect(setup.getByText("Bitwarden is ready.")).toBeVisible();
   await setup.getByRole("button", { name: words("continue") }).click();
+  await setup.getByRole("button", { name: words("not_now") }).click();
   await expect(setup.getByRole("heading", { name: words("setup_password_managers") })).toBeVisible();
   expect(server.requests).toContain("POST /identity/connect/token");
 
@@ -177,6 +179,29 @@ test("asks on the page before saving a new login to Bitwarden", async ({ context
   await expect(card.getByText(words("save_password_title", { account: "Bitwarden" }))).toBeVisible();
   await expect(card.getByText("bw-new@example.com")).toBeVisible();
   await expect(card.getByText("localhost", { exact: true })).toBeVisible();
+  await card.getByRole("button", { name: words("save") }).click();
+  await expect(card.getByText(words("save_saved"))).toBeVisible();
+  await expect.poll(() => server.ciphers.length).toBe(2);
+});
+
+test("keeps asking on the page a sign-in redirects to after the card showed (#73)", async ({ context, siteUrl }) => {
+  const { server } = await signedIn(context, siteUrl);
+  const page = await context.newPage();
+  await page.goto(`${siteUrl}/signin.html?mode=redirect`);
+  await page.locator("#user").fill("bw-new@example.com");
+  await page.locator("#pass").fill("typed-pass");
+  await page.locator("#pass").press("Escape");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  // the in-between page leaves as soon as the card shows on it
+  await page.waitForURL(/welcome\.html$/);
+  await expect(page.getByText("Welcome!")).toBeVisible();
+
+  const card = await expect
+    .poll(() => page.frames().find((f) => f.url().includes("/save.html")) ?? null)
+    .not.toBeNull()
+    .then(() => page.frames().find((f) => f.url().includes("/save.html")));
+  if (!card) throw new Error("no card");
+  await expect(card.getByText(words("save_password_title", { account: "Bitwarden" }))).toBeVisible();
   await card.getByRole("button", { name: words("save") }).click();
   await expect(card.getByText(words("save_saved"))).toBeVisible();
   await expect.poll(() => server.ciphers.length).toBe(2);
