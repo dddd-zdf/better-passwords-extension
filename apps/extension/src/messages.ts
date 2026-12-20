@@ -15,6 +15,7 @@ import type {
   PasskeyRequestMessage,
 } from "./passkeys/types.ts";
 import type { FieldRules, PasswordStyle, Strength, Suggestion } from "./passwords/generate.ts";
+import type { Problem, ReportDetails } from "./report/types.ts";
 import type { SaveSubject } from "./saving/offer-save.ts";
 import type { SaveView } from "./saving/save-cards.ts";
 
@@ -123,6 +124,8 @@ export type Request =
   | { type: "allow-insecure-host"; tabId: number }
   /** Stop Filling Here, for the tab's host: `tabId` from the popup; the inline menu is bound to its tab. */
   | { type: "stop-insecure-host"; tabId?: number }
+  /** "Report this page": sends a cleaned copy of its forms to the developer (docs/reports.md). */
+  | { type: "report-page"; tabId: number; problem: Problem; details: ReportDetails }
   /** Verification codes saved for the tab's site, without digits (see OneTimeCodesResult). */
   | { type: "list-one-time-codes"; tabId?: number }
   /** The payment cards saved in the unlocked accounts, without numbers or codes (the inline menu's tab). */
@@ -149,7 +152,7 @@ export type Request =
   | { type: "fill-bank-connection"; tabId: number; frameId: number; ref: string }
   /** A found login's password, for the popup to copy; the account may ask the user first. */
   | { type: "found-password"; ref: string; tabId?: number }
-  /** The popup copied a login's username or password: the clipboard is cleared in a while. */
+  /** A username or password was copied (popup, menu, save card): the clipboard is cleared in a while. */
   | { type: "copied" }
   /** Locks one account, or every account. */
   | { type: "lock"; account?: string }
@@ -225,6 +228,8 @@ export type Request =
   | { type: "generate-passwords"; nonce: string }
   /** Fills the chosen password; Apple Passwords is asked to save it when the form is submitted. */
   | { type: "use-generated-password"; nonce: string; style: PasswordStyle }
+  /** The generated password already filled into the tab's page, for its field's menu to show and copy. */
+  | { type: "filled-password"; nonce: string }
   // Hide My Email, on email fields (the menu is bound to its tab)
   /** `logins`: the site's saved logins too (an email field that may sign in). */
   | { type: "email-suggestions"; nonce: string; logins?: boolean }
@@ -586,6 +591,7 @@ interface Responses {
   "insecure-page": InsecurePage | null;
   "allow-insecure-host": "allowed" | "pending";
   "stop-insecure-host": null;
+  "report-page": null;
   "fill-from-menu": { result: string };
   "list-one-time-codes": OneTimeCodesResult;
   "fill-one-time-code": { result: string };
@@ -610,6 +616,8 @@ interface Responses {
   /** `unavailable`: why the site's rules leave nothing worth suggesting. */
   "generate-passwords": GeneratedPasswords | { unavailable: string };
   "use-generated-password": { result: NewPasswordResult };
+  /** `password`: undefined once it's forgotten (an account locked, the background restarted). */
+  "filled-password": { password?: string };
   /** Without the passwords: the popup only shows who they're for. */
   "unconfirmed-passwords": { id: string; username: string }[];
   /** `saved`: the account confirmed it has it now; else its provider is asking the user. */

@@ -4,7 +4,7 @@ Better Passwords is a browser extension that fills and saves logins from the pas
 - **Apple Passwords** (iCloud Keychain) on macOS and Windows. It stores no passwords: every request goes to Apple's own helper program, which ships with macOS 14 and later, and with iCloud for Windows.
 - **Bitwarden** (bitwarden.com, bitwarden.eu or a self-hosted server). Bitwarden has nothing on the computer to ask, so the extension is a Bitwarden client: it signs in, keeps the encrypted vault, and decrypts it in memory while unlocked. See [bitwarden.md](bitwarden.md).
 
-It runs no server of its own.
+No server of ours ever gets what's in them. The only thing sent to one is a report of a page we get wrong, when the user sends it: see [reports.md](reports.md).
 
 ```
 popup · inline menu (our extension pages)      autofill content script (on login pages)
@@ -214,7 +214,9 @@ Errors from packages say what they say in English; the extension passes Bitwarde
 
 ## New passwords (sign-up and change-password forms)
 
-Password fields on sign-up and change-password forms get a menu with two generated passwords: Apple's style (`xxxxxx-xxxxxx-xxxxxx`) and one without special characters. Both follow the field's `minlength`, `maxlength` and `passwordrules`. When those limits make a password weaker than usual (a short `maxlength`, digits only), it's still offered, since anything the user makes up instead would be weaker: it's called Suggested Password, with a yellow or red badge that says which rule held it back (`src/passwords/generate.ts` counts how many passwords the rules leave). Only rules no password can meet, or that leave too few passwords to keep one secret, get no suggestion, and the menu says so in one line. The alternative without special characters is left out when the site requires one. They are generated in the background worker, and shown masked until the user hovers the eye.
+Password fields on sign-up and change-password forms get a menu with two generated passwords: Apple's style (`xxxxxx-xxxxxx-xxxxxx`) and one without special characters. Both follow the field's `minlength`, `maxlength` and `passwordrules`. When those limits make a password weaker than usual (a short `maxlength`, digits only), it's still offered, since anything the user makes up instead would be weaker: it's called Suggested Password, with a yellow or red badge that says which rule held it back (`src/passwords/generate.ts` counts how many passwords the rules leave). Only rules no password can meet, or that leave too few passwords to keep one secret, get no suggestion, and the menu says so in one line. The alternative without special characters is left out when the site requires one. They are generated in the background worker, and shown masked until the user hovers the eye. Next to the eye, a button copies the password, for a form that doesn't take it in every field; once it's filled, the field's menu still has the button.
+
+The password goes into every new-password field of the form. A confirmation the page marks `current-password` by mistake (JYSK's) counts as one when it comes right after the new password and its name or id says it repeats it (`passwordConfirm`).
 
 Like Safari, the chosen password is filled right away, and Apple Passwords is asked to save it once the page moves on with it. Apple's helper shows macOS's "Save password?" prompt but never reports the outcome, so the background then looks the login up until it appears.
 
@@ -222,7 +224,7 @@ Like Safari, the chosen password is filled right away, and Apple Passwords is as
 
 The username is the one in the form, tracked as the user types, or the last username or email typed on the page (multi-step sign-ups). A form with no username or email field at all (a password reset, or a change of password) gets a guess: the login just chosen on that site (say, in its "forgot password" form, even in another tab, since reset links open a new one), or the site's only login. The menu shows it ("For bob@example.com"), and macOS's own prompt confirms the update. A remembered choice is forgotten once a password is saved with it, after a completed sign-in on that site, after 10 minutes, or on locking; no guess is better than a stale one. A sign-up's email field, even empty, means no guess. Without a username, macOS asks for it in its dialog, and the new login that appears tells us which name was saved.
 
-Until Apple Passwords confirms a new login, the password is kept in memory and listed in the popup with a Copy button for the rest of the session. An update to an existing login can't be confirmed (the list looks the same), so it is assumed and kept listed too.
+Until Apple Passwords confirms a new login, the password is kept in memory and listed in the popup with a Save button for the rest of the session. An update to an existing login can't be confirmed (the list looks the same), so it is assumed and kept listed too.
 
 ## Your email addresses (with the companion app)
 
