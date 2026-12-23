@@ -42,6 +42,7 @@ export interface MenuOffersDeps {
   memory: Pick<TabMemory, "linkedLogin" | "chosenLogin" | "signedInAs" | "accountFor">;
   /** The login last filled on each site, listed first. */
   lastUsed: Pick<LastUsed, "lastOf">;
+  debuggerAttached?(tabId: number): Promise<boolean>;
   settings(): Promise<Settings>;
   companion: Pick<Companion, "state" | "myEmails" | "canCreateHideMyEmail">;
   aliases: Pick<ICloudAliases, "state">;
@@ -73,7 +74,8 @@ export class MenuOffers {
 
   /** Minimal mode: whether each field would get a menu, so it gets the icon that opens one. */
   async icons(tabId: number, pageUrl: string, fields: { kind: FieldKind; signIn: boolean }[]): Promise<boolean[]> {
-    if (!(await this.deps.settings()).minimalMode) return fields.map(() => false);
+    if (!(await this.deps.settings()).minimalMode && !(await this.deps.debuggerAttached?.(tabId)))
+      return fields.map(() => false);
     // a page has a few kinds of fields: ask once for each
     const answers = new Map<string, Promise<boolean>>();
     return Promise.all(

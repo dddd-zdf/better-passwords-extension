@@ -18,9 +18,18 @@ export default defineContentScript({
     if (!frameOriginToFill()) return;
     // on until the settings say otherwise: they're on by default, and reading them takes a moment
     let lists: ReturnType<typeof watchBrowserLists> | undefined = watchBrowserLists();
+    let attached = false;
+    let current: unknown;
+    // Shared only with our other content script in this frame's isolated world.
+    const frame = globalThis as typeof globalThis & { setDebuggerLists?: (on: boolean) => void };
+    frame.setDebuggerLists = (on) => {
+      attached = on;
+      apply(current);
+    };
     const apply = (settings: unknown) => {
+      current = settings;
       const saved = settings as Partial<Settings> | undefined;
-      const menuOnClick = saved?.inlineMenu !== false && saved?.minimalMode !== true;
+      const menuOnClick = !attached && saved?.inlineMenu !== false && saved?.minimalMode !== true;
       const passkeys = menuOnClick && saved?.hidePasskeyList !== false;
       const addresses = !import.meta.env.FIREFOX && menuOnClick && saved?.hideAddressList !== false;
       if (!passkeys && !addresses) {

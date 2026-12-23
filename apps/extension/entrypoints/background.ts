@@ -34,6 +34,7 @@ import { addInsecurePageHint } from "@/src/background/toolbar-hint.ts";
 import { applyBrowserPasswordsOff, browserPasswordsOff } from "@/src/browser-passwords.ts";
 import { CLEAR_CLIPBOARD_ALARM, CLEAR_CLIPBOARD_MS, clearClipboard } from "@/src/clipboard.ts";
 import { Companion } from "@/src/companion.ts";
+import { WINDOWS_PAIRING_FORK } from "@/src/config.ts";
 import { fillCredentials } from "@/src/fill.ts";
 import { t } from "@/src/i18n.ts";
 import {
@@ -554,6 +555,7 @@ export default defineBackground(() => {
     accounts,
     memory,
     lastUsed,
+    debuggerAttached,
     settings: getSettings,
     companion,
     aliases,
@@ -903,12 +905,30 @@ export default defineBackground(() => {
     return { status: "signed-in", account: id };
   }
 
+  // Only inspect attachment metadata. Never attach, detach or send debugger commands.
+  // Frames loading together share a snapshot, but a later focus gets a fresh one.
+  let pendingTargets: Promise<Set<number>> | undefined;
+  async function debuggerAttached(tabId: number) {
+    if (!WINDOWS_PAIRING_FORK || !browser.debugger) return false;
+    pendingTargets ??= browser.debugger
+      .getTargets()
+      .then(
+        (targets) =>
+          new Set(targets.flatMap((t) => (t.type === "page" && t.attached && t.tabId !== undefined ? [t.tabId] : []))),
+      )
+      .finally(() => {
+        pendingTargets = undefined;
+      });
+    return (await pendingTargets).has(tabId);
+  }
+
   async function handle(request: Request, caller: Caller, toolbarPopup: boolean): Promise<unknown> {
     // who may ask what: see ACCESS
     if (!mayAsk(caller, request.type)) throw new Error("not allowed");
     // Apple's sign-in form on icloud.com: its one question
     if (caller.kind === "icloud-sign-in") return isICloudTab(caller.tabId);
     if (caller.kind === "content-script") {
+      if (request.type === "debugger-attached") return debuggerAttached(caller.tabId);
       if (request.type === "autofill-status")
         return autofillStatus(caller, request.kind, request.unsure, request.signIn);
       if (request.type === "menu-icons") return offers.icons(caller.tabId, caller.url, request.fields);
@@ -1588,7 +1608,12 @@ export default defineBackground(() => {
     }
     if (caller.kind === "content-script") {
       // (icons on a page's fields say nothing about which frame the user fills: the menu they open does)
-      if (request.type !== "menu-icons" && caller.frameId !== 0 && isSameSiteFrame(caller.url, sender.tab?.url)) {
+      if (
+        request.type !== "menu-icons" &&
+        request.type !== "debugger-attached" &&
+        caller.frameId !== 0 &&
+        isSameSiteFrame(caller.url, sender.tab?.url)
+      ) {
         signInFrames.set(caller.tabId, new URL(caller.url));
       } else if (request.type === "autofill-status") {
         // a field of the page's own origin has focus now

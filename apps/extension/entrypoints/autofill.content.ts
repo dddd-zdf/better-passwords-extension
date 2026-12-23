@@ -33,7 +33,7 @@ import { SaveCardHost } from "@/src/autofill/save-card-host.ts";
 import { SentForms } from "@/src/autofill/sent-forms.ts";
 import { deepActiveElement, deepQueryAll, deepTarget, formOf, isFocused } from "@/src/autofill/shadow.ts";
 import { isGone } from "@/src/autofill/submission.ts";
-import { FILL_MATCHES } from "@/src/config.ts";
+import { FILL_MATCHES, WINDOWS_PAIRING_FORK } from "@/src/config.ts";
 import {
   asksForUsername,
   fillCard,
@@ -108,6 +108,29 @@ export default defineContentScript({
     // browser's, so the browser's lists aren't hidden then (see browser-lists.content.ts).
     // Undefined until the settings are read: nothing opens on focus meanwhile.
     let minimal: boolean | undefined;
+    let savedMinimal = false;
+    let attached = false;
+    let checkId = 0;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    ctx.onInvalidated(() => {
+      ++checkId;
+      clearTimeout(retry);
+    });
+
+    // There is no global debugger attach event. Check on load and before automatic
+    // offers, then watch for detach only while the override is active.
+    async function checkDebugger() {
+      const id = ++checkId;
+      const on = await send({ type: "debugger-attached" }).catch(() => attached);
+      if (id !== checkId) return;
+      clearTimeout(retry);
+      if (on) retry = setTimeout(checkDebugger, 1000);
+      if (on === attached) return;
+      attached = on;
+      const frame = globalThis as typeof globalThis & { setDebuggerLists?: (on: boolean) => void };
+      frame.setDebuggerLists?.(on);
+      updateMode();
+    }
     // point out the browser's own password manager when it fills a login form too (a setting)
     let browserFillHint = true;
     // the user turned the browser's own password manager off (a copy of the browser's setting)
@@ -181,7 +204,7 @@ export default defineContentScript({
     const newPasswordFields = new Map<string, HTMLInputElement>();
 
     /** `asked`: the user clicked the field or pressed ↓; on focus alone, an empty menu stays hidden. */
-    async function offer(field: HTMLInputElement, kind: FieldKind, asked: boolean) {
+    async function offer(field: HTMLInputElement, kind: FieldKind, asked: boolean, manual: boolean) {
       if (menu.anchor === field || dismissed === field || dismissedGroup.has(field) || fillingCode) return;
       if (field === browserList) return;
       // like Safari: a code is offered while the field is empty, not over one being typed
@@ -195,6 +218,10 @@ export default defineContentScript({
         nonce: undefined,
         orGenerate: undefined,
       }));
+      if (WINDOWS_PAIRING_FORK && !manual && ticket === request) {
+        await checkDebugger();
+        if (minimal) return;
+      }
       // the user may have moved on while we asked
       if (ticket !== request || !isFocused(field)) return;
       const passkeys = hasHiddenPasskeyList(field);
@@ -310,11 +337,11 @@ export default defineContentScript({
     }
 
     /** Offers a menu for `target` if it gets one; returns whether it does. */
-    function offerFor(target: EventTarget | null, asked = false): boolean {
+    function offerFor(target: EventTarget | null, asked = false, manual = false): boolean {
       const kind = fieldKind(target);
       if (!kind) return false;
       watchListsOn(target as HTMLInputElement);
-      void offer(target as HTMLInputElement, kind, asked);
+      void offer(target as HTMLInputElement, kind, asked, manual);
       return true;
     }
 
@@ -330,7 +357,7 @@ export default defineContentScript({
       // click, it may show one, which would stay open over our menu: that closes it.
       if (!isFocused(field)) focusWithoutBrowserLists(field, { preventScroll: true });
       else browserDropdown.close(field);
-      offerFor(field, true);
+      offerFor(field, true, true);
     }
 
     /** Minimal mode on or off, from the settings; on, any change to them may change which fields get icons. */
@@ -338,7 +365,12 @@ export default defineContentScript({
       browserFillHint = (settings as Partial<Settings> | undefined)?.browserFillHint !== false;
       browserPasswordsOff = (settings as Partial<Settings> | undefined)?.browserPasswordsOff === true;
       inlineMenu = (settings as Partial<Settings> | undefined)?.inlineMenu !== false;
-      const on = (settings as Partial<Settings> | undefined)?.minimalMode === true;
+      savedMinimal = (settings as Partial<Settings> | undefined)?.minimalMode === true;
+      updateMode();
+    }
+
+    function updateMode() {
+      const on = savedMinimal || attached;
       if (on === minimal) {
         if (on) menuIcons.refresh();
         return;
@@ -809,6 +841,7 @@ export default defineContentScript({
       }
     }
 
+    if (WINDOWS_PAIRING_FORK) void checkDebugger();
     // a field focused before the content script ran (autofocus) gets its menu now, unless minimal
     void browser.storage.local
       .get("settings")

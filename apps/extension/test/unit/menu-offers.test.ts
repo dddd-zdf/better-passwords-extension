@@ -58,6 +58,7 @@ async function offersFor({
     accounts,
     memory,
     lastUsed,
+    debuggerAttached: vi.fn(async (_tabId: number) => false),
     settings: async () => ({ ...DEFAULT_SETTINGS, ...settings }),
     companion: {
       state: vi.fn(async () => companion),
@@ -382,6 +383,19 @@ describe("minimal mode's field icons", () => {
     expect(await offers.icons(TAB, PAGE, [...fields])).toEqual([true, true, false, false]);
     // the two login fields: one question
     expect(spy.mock.calls.length).toBeLessThanOrEqual(2);
+  });
+
+  it("overrides Automatic only for the attached tab and respects saved Minimal after detach", async () => {
+    const settings = { minimalMode: false };
+    const { offers, deps } = await offersFor({ settings });
+    const icons = (id: number) => offers.icons(id, PAGE, [{ kind: "login", signIn: false }]);
+    deps.debuggerAttached.mockImplementation(async (id) => id === TAB);
+    expect(await icons(TAB)).toEqual([true]);
+    expect(await icons(TAB + 1)).toEqual([false]);
+    deps.debuggerAttached.mockResolvedValue(false);
+    expect(await icons(TAB)).toEqual([false]);
+    settings.minimalMode = true;
+    expect(await icons(TAB)).toEqual([true]);
   });
 
   it("are none outside minimal mode", async () => {

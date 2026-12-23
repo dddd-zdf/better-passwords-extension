@@ -94,6 +94,7 @@ export default defineConfig({
         "alarms",
         "idle",
         "activeTab",
+        ...(isWindowsPairingFork ? ["debugger"] : []),
         "scripting",
         // while Hide My Email is on, sets icloud.com's Origin on our own requests to iCloud
         "declarativeNetRequestWithHostAccess",

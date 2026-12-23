@@ -282,6 +282,7 @@ export type Request =
   /** `plain`: at no site (the search's Open Passwords row, where the user searches there). */
   | { type: "open-passwords-app"; tabId?: number; account?: string; plain?: boolean }
   // content script → background (the only requests content scripts may send)
+  | { type: "debugger-attached" }
   /** `unsure`: a password field that may be a sign-up's (see isUnsurePasswordField). */
   /** `signIn`: an email field that may sign in (see maySignIn), which lists the site's logins. */
   | { type: "autofill-status"; kind: FieldKind; unsure?: boolean; signIn?: boolean }
@@ -608,6 +609,7 @@ interface Responses {
   "get-settings": Settings;
   "set-settings": Settings;
   "set-account-settings": AccountSettings;
+  "debugger-attached": boolean;
   "autofill-status": AutofillStatus;
   "menu-icons": boolean[];
   /** "open": whether the page shows it; "trustworthy": the answer; anything else: null. */
