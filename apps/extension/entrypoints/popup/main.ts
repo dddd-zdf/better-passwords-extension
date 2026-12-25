@@ -11,9 +11,10 @@ import {
 } from "@/src/accounts/save-to.ts";
 import type { AccountView } from "@/src/accounts/types.ts";
 import { HME_CONSENT_PORT, requestHideMyEmailConsent } from "@/src/aliases/icloud/consent.ts";
+import { agentOrigin } from "@/src/background/agent-autofill.ts";
 import { browserPasswordsOff, turnOffBrowserPasswords, turnOnBrowserPasswords } from "@/src/browser-passwords.ts";
 import { askToClearClipboard } from "@/src/clipboard.ts";
-import { DISPLAY_NAME, FILL_MATCHES } from "@/src/config.ts";
+import { DISPLAY_NAME, FILL_MATCHES, WINDOWS_PAIRING_FORK } from "@/src/config.ts";
 import { localizePage, t, tn } from "@/src/i18n.ts";
 import { lastUsedMark } from "@/src/menu/suggestions.ts";
 import {
@@ -1455,7 +1456,7 @@ async function fill(tabId: number, ref: string) {
 }
 
 /** The options that are on/off switches. */
-type Toggle = Exclude<keyof Settings, (typeof SAVE_TO_SETTING)[SaveKind]>;
+type Toggle = Exclude<keyof Settings, (typeof SAVE_TO_SETTING)[SaveKind] | "agentAutofillOrigins">;
 type AccountToggle = "lockOnScreenLock" | "touchId" | "passkeys";
 
 type Option<K extends string> = (key: K, label: string, detail?: string, disabled?: boolean) => HTMLElement;
@@ -1560,11 +1561,13 @@ async function footer(status: Status, tabId?: number) {
     await send({ type: "lock" });
     window.close();
   });
+  const agentAuto = WINDOWS_PAIRING_FORK ? await agentAutofillOptions(settings, tabId) : null;
   return h(
     "div",
     { class: "settings" },
     h("h2", { textContent: t("popup_suggestions") }),
     modes,
+    agentAuto,
     option("inlineMenu", t("popup_saved_passwords"), t("popup_saved_passwords_detail")),
     ...browserLists,
     option("oneTimeCodes", t("popup_codes"), t("popup_codes_detail")),
@@ -1593,6 +1596,51 @@ async function footer(status: Status, tabId?: number) {
     // nothing unlocked: nothing to lock
     ...(status.accounts.some((a) => a.state === "unlocked") ? [h("hr"), h("div", { class: "actions end" }, lock)] : []),
   );
+}
+
+/** Explicit consent is local to the current HTTPS origin; enable only through the toolbar. */
+async function agentAutofillOptions(settings: Settings, tabId?: number) {
+  const current =
+    tabId === undefined ? undefined : agentOrigin((await browser.tabs.get(tabId).catch(() => undefined))?.url);
+  const origins = settings.agentAutofillOrigins;
+  const section = h(
+    "div",
+    { class: "settings" },
+    h("h2", { textContent: "Agent autofill" }),
+    h("p", {
+      class: "detail",
+      textContent:
+        "Only in debugger-controlled tabs, for sites you allow. Fills a single matching login; never submits or unlocks the vault.",
+    }),
+  );
+  if (current !== undefined && tabId !== undefined) {
+    const toggle = toggleFor<"enabled">({ enabled: origins.includes(current) }, async (_key, enabled) => {
+      if (
+        enabled &&
+        !window.confirm(
+          `Allow automatic credential filling on ${current} in debugger-controlled tabs? An agent with page access may be able to read filled fields.`,
+        )
+      )
+        return false;
+      await send({ type: "set-agent-autofill-origin", origin: current, enabled, tabId });
+      await refresh();
+      return true;
+    });
+    section.append(toggle("enabled", "Allow on this site", current));
+  }
+  for (const origin of origins.filter((origin) => origin !== current)) {
+    const remove = h("button", { class: "link", textContent: `Remove ${origin}` });
+    remove.addEventListener("click", async () => {
+      try {
+        await send({ type: "set-agent-autofill-origin", origin, enabled: false });
+        await refresh();
+      } catch (error) {
+        await refresh(messageOf(error));
+      }
+    });
+    section.append(remove);
+  }
+  return section;
 }
 
 function openIcon() {

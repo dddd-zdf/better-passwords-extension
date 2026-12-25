@@ -54,6 +54,11 @@ describe("what each caller may ask", () => {
     }
   });
 
+  it("agent autofill comes only from content scripts and the allowlist only from the popup", () => {
+    expect(allowed("agent-autofill")).toEqual(["content script"]);
+    expect(allowed("set-agent-autofill-origin")).toEqual(["popup"]);
+  });
+
   it("reporting a page is the user's to do, in our own pages, never the inline menu's", () => {
     expect(allowed("report-page")).toEqual(["popup", "page in a tab"]);
   });

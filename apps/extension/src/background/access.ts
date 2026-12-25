@@ -34,6 +34,8 @@ export type Access = "content-script" | "icloud-sign-in" | "popup" | "ours" | "p
 export const ACCESS: { readonly [T in Request["type"]]: Access } = {
   // what a page's content script tells, and asks for its fields
   "debugger-attached": "content-script",
+  "agent-autofill": "content-script",
+  "set-agent-autofill-origin": "popup",
   "autofill-status": "content-script",
   "menu-icons": "content-script",
   "generated-username": "content-script",

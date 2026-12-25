@@ -19,10 +19,12 @@ import {
 import { SAVE_KINDS, SAVE_TO_SETTING } from "@/src/accounts/save-to.ts";
 import { createStrongboxLink, strongboxEntry, syncStrongboxAccounts } from "@/src/accounts/strongbox/index.ts";
 import { type Account, type AccountSettings, type AccountState, NO_TAB, type Tab } from "@/src/accounts/types.ts";
+import { agentAutofillForm } from "@/src/agent-autofill-form.ts";
 import { HME_CONSENT_PORT, hasHideMyEmailConsent } from "@/src/aliases/icloud/consent.ts";
 import { ICloudAliases } from "@/src/aliases/icloud/provider.ts";
 import type { FieldKind } from "@/src/autofill/fields.ts";
 import { type Caller, callerOf, mayAsk } from "@/src/background/access.ts";
+import { AgentAutofill, agentOrigin } from "@/src/background/agent-autofill.ts";
 import { BankConnections } from "@/src/background/bank-connections.ts";
 import { injectContentScripts, manifestMatches, registerContentScripts } from "@/src/background/content-scripts.ts";
 import { hostPattern, InsecureHosts } from "@/src/background/insecure-hosts.ts";
@@ -922,6 +924,25 @@ export default defineBackground(() => {
     return (await pendingTargets).has(tabId);
   }
 
+  const agentAutofill = new AgentAutofill({
+    permitted: async (tabId, origin) =>
+      WINDOWS_PAIRING_FORK &&
+      accounts.anyUnlocked &&
+      (await getSettings()).agentAutofillOrigins.includes(origin) &&
+      agentOrigin((await browser.tabs.get(tabId)).url) === origin &&
+      (await debuggerAttached(tabId)),
+    logins: (tabId, page) => accounts.logins(page, { tabId }),
+    credential: (tabId, page, ref) => accounts.credential(page, ref, { tabId }),
+    form: async (tabId, origin, username, password, step) => {
+      const [injection] = await browser.scripting.executeScript({
+        target: { tabId, frameIds: [0] },
+        func: agentAutofillForm,
+        args: [origin, username ?? null, password ?? null, step ?? null],
+      });
+      return injection?.result ?? "none";
+    },
+  });
+
   async function handle(request: Request, caller: Caller, toolbarPopup: boolean): Promise<unknown> {
     // who may ask what: see ACCESS
     if (!mayAsk(caller, request.type)) throw new Error("not allowed");
@@ -929,6 +950,7 @@ export default defineBackground(() => {
     if (caller.kind === "icloud-sign-in") return isICloudTab(caller.tabId);
     if (caller.kind === "content-script") {
       if (request.type === "debugger-attached") return debuggerAttached(caller.tabId);
+      if (request.type === "agent-autofill") return agentAutofill.run(caller.tabId, caller.url, caller.frameId);
       if (request.type === "autofill-status")
         return autofillStatus(caller, request.kind, request.unsure, request.signIn);
       if (request.type === "menu-icons") return offers.icons(caller.tabId, caller.url, request.fields);
@@ -1295,7 +1317,23 @@ export default defineBackground(() => {
       case "get-settings":
         return getSettings();
       case "set-settings":
+        // This sensitive allowlist is changed only by the toolbar popup's dedicated request.
+        if ("agentAutofillOrigins" in request.settings) throw new Error("Use the toolbar to change agent autofill.");
         return saveSettings(request.settings);
+      case "set-agent-autofill-origin": {
+        if (!WINDOWS_PAIRING_FORK || !toolbarPopup || agentOrigin(request.origin) !== request.origin)
+          throw new Error("Not an allowed HTTPS origin.");
+        if (
+          request.enabled &&
+          (request.tabId === undefined || agentOrigin((await browser.tabs.get(request.tabId)).url) !== request.origin)
+        )
+          throw new Error("The selected tab changed. Open the popup again.");
+        const before = (await getSettings()).agentAutofillOrigins;
+        const origins = request.enabled
+          ? [...new Set([...before, request.origin])]
+          : before.filter((origin) => origin !== request.origin);
+        return saveSettings({ agentAutofillOrigins: origins });
+      }
       case "set-account-settings": {
         // Bitwarden's Touch ID is more than a setting: the companion app keeps a key for it
         const { unlock } = accounts.get(request.account);
@@ -1611,6 +1649,7 @@ export default defineBackground(() => {
       if (
         request.type !== "menu-icons" &&
         request.type !== "debugger-attached" &&
+        request.type !== "agent-autofill" &&
         caller.frameId !== 0 &&
         isSameSiteFrame(caller.url, sender.tab?.url)
       ) {
@@ -1664,6 +1703,11 @@ async function getSettings(): Promise<Settings> {
   const merged: Record<string, unknown> = { ...DEFAULT_SETTINGS, ...(settings as Partial<Settings> | undefined) };
   // kept per account now (see accountsStore)
   for (const key of LEGACY_ACCOUNT_SETTINGS) delete merged[key];
+  merged.agentAutofillOrigins = Array.isArray(merged.agentAutofillOrigins)
+    ? merged.agentAutofillOrigins.filter(
+        (origin): origin is string => typeof origin === "string" && agentOrigin(origin) === origin,
+      )
+    : [];
   return merged as unknown as Settings;
 }
 

@@ -117,6 +117,72 @@ export default defineContentScript({
       clearTimeout(retry);
     });
 
+    // A site must be explicitly opted in. Only ask from the top frame and when a debugger is attached;
+    // the background repeats all authorization checks before any credential is read or written.
+    let agentAllowed = false;
+    let agentPending = false;
+    let agentFinished = false;
+    let agentUsernameFilled = false;
+    let agentTimer: ReturnType<typeof setTimeout> | undefined;
+    let agentLastAttempt = 0;
+    let agentObserver: MutationObserver | undefined;
+    function scheduleAgentFill() {
+      if (!agentAllowed || agentFinished || agentPending || !attached) return;
+      if (agentTimer !== undefined) return;
+      if (
+        !document.querySelector(
+          'input[type="password"], input[autocomplete~="username"], input[data-better-passwords-autocomplete~="username"]',
+        )
+      )
+        return;
+      agentTimer = setTimeout(
+        async () => {
+          agentTimer = undefined;
+          if (!agentAllowed || agentFinished || agentPending || !attached) return;
+          // Don't repeatedly fill a username-only step that the page clears after a failed attempt.
+          if (agentUsernameFilled && !document.querySelector('input[type="password"]')) return;
+          agentPending = true;
+          agentLastAttempt = Date.now();
+          try {
+            const result = await send({ type: "agent-autofill" });
+            if (result === "filled") {
+              agentFinished = true;
+              agentObserver?.disconnect();
+            } else if (result === "username-filled") agentUsernameFilled = true;
+          } catch {
+            // A locked vault or a changed tab is left for ordinary manual autofill.
+          } finally {
+            agentPending = false;
+          }
+        },
+        Math.max(200, 1500 - (Date.now() - agentLastAttempt)),
+      );
+    }
+    function updateAgentPolicy(settings: Partial<Settings> | undefined) {
+      agentAllowed =
+        WINDOWS_PAIRING_FORK &&
+        window === window.top &&
+        settings?.agentAutofillOrigins?.includes(location.origin) === true;
+      agentObserver?.disconnect();
+      clearTimeout(agentTimer);
+      agentTimer = undefined;
+      if (agentAllowed && !agentFinished) {
+        agentObserver = new MutationObserver(scheduleAgentFill);
+        agentObserver.observe(document.documentElement, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ["type", "hidden", "disabled", "class", "style", "autocomplete"],
+        });
+        void checkDebugger();
+        scheduleAgentFill();
+      }
+    }
+    ctx.onInvalidated(() => {
+      clearTimeout(agentTimer);
+      agentObserver?.disconnect();
+    });
+
     // There is no global debugger attach event. Check on load and before automatic
     // offers, then watch for detach only while the override is active.
     async function checkDebugger() {
@@ -130,6 +196,7 @@ export default defineContentScript({
       const frame = globalThis as typeof globalThis & { setDebuggerLists?: (on: boolean) => void };
       frame.setDebuggerLists?.(on);
       updateMode();
+      scheduleAgentFill();
     }
     // point out the browser's own password manager when it fills a login form too (a setting)
     let browserFillHint = true;
@@ -366,6 +433,7 @@ export default defineContentScript({
       browserPasswordsOff = (settings as Partial<Settings> | undefined)?.browserPasswordsOff === true;
       inlineMenu = (settings as Partial<Settings> | undefined)?.inlineMenu !== false;
       savedMinimal = (settings as Partial<Settings> | undefined)?.minimalMode === true;
+      updateAgentPolicy(settings as Partial<Settings> | undefined);
       updateMode();
     }
 
@@ -409,6 +477,10 @@ export default defineContentScript({
         const target = deepTarget(event);
         hostedMenus?.dismissUnless(target);
         if (target === menu.element || fillingCode) return;
+        if (agentAllowed) {
+          void checkDebugger();
+          scheduleAgentFill();
+        }
         // minimal mode: focus alone opens nothing (and before the settings are read, nothing yet)
         if (minimal !== false) {
           if (menu.isOpen && target !== menu.anchor) menu.close();

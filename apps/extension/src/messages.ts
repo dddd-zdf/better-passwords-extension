@@ -283,6 +283,8 @@ export type Request =
   | { type: "open-passwords-app"; tabId?: number; account?: string; plain?: boolean }
   // content script → background (the only requests content scripts may send)
   | { type: "debugger-attached" }
+  | { type: "agent-autofill" }
+  | { type: "set-agent-autofill-origin"; origin: string; enabled: boolean; tabId?: number }
   /** `unsure`: a password field that may be a sign-up's (see isUnsurePasswordField). */
   /** `signIn`: an email field that may sign in (see maySignIn), which lists the site's logins. */
   | { type: "autofill-status"; kind: FieldKind; unsure?: boolean; signIn?: boolean }
@@ -398,6 +400,8 @@ export interface Settings {
    * opens them, or ↓.
    */
   minimalMode: boolean;
+  /** Windows fork only: explicit origins allowed for automatic fill in debugger-attached tabs. */
+  agentAutofillOrigins: string[];
   /**
    * The account new logins are saved to (its id); empty: none picked, the first in the user's
    * order that saves them (see defaultAccount). Or SAVE_TO_ALL: every account that saves them.
@@ -425,6 +429,7 @@ export const DEFAULT_SETTINGS: Settings = {
   browserFillHint: true,
   browserPasswordsOff: false,
   minimalMode: false,
+  agentAutofillOrigins: [],
   saveNewLoginsTo: "",
   saveNewCardsTo: "",
   saveNewPasskeysTo: "",
@@ -610,6 +615,8 @@ interface Responses {
   "set-settings": Settings;
   "set-account-settings": AccountSettings;
   "debugger-attached": boolean;
+  "agent-autofill": import("./agent-autofill-form.ts").AgentFormResult;
+  "set-agent-autofill-origin": Settings;
   "autofill-status": AutofillStatus;
   "menu-icons": boolean[];
   /** "open": whether the page shows it; "trustworthy": the answer; anything else: null. */
